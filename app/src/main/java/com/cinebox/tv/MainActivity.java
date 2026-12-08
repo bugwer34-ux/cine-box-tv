@@ -12,13 +12,16 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.GridView;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -35,6 +38,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -42,11 +46,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final String CSV_URL =
             "https://docs.google.com/spreadsheets/d/1H42JpKqm4I79wfHBA7QLGhoOarS8MVmk1-7mdFJO3J0/export?format=csv&gid=0";
+
+    private static final Pattern NUMBER_PATTERN = Pattern.compile("(\\d+)");
 
     private final ExecutorService executor = Executors.newFixedThreadPool(4);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -55,11 +63,13 @@ public class MainActivity extends AppCompatActivity {
     private final List<CatalogGroup> allGroups = new ArrayList<>();
     private final List<CatalogGroup> filteredGroups = new ArrayList<>();
     private String selectedCategory = "All";
+    private String searchQuery = "";
 
     private LinearLayout categoryBar;
     private GridView gridView;
     private ProgressBar progressBar;
     private TextView statusText;
+    private EditText searchInput;
     private CatalogAdapter adapter;
 
     static class MediaItem {
@@ -102,28 +112,28 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0F1117"));
-        root.setPadding(dp(20), dp(16), dp(20), dp(12));
+        root.setPadding(dp(16), dp(14), dp(16), dp(10));
 
-        // Top Header
+        // Top Header with Icon
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(0, 0, 0, dp(10));
 
+        ImageView logoImg = new ImageView(this);
+        logoImg.setImageResource(R.drawable.ic_launcher);
+        LinearLayout.LayoutParams logoImgLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        logoImgLp.rightMargin = dp(10);
+        header.addView(logoImg, logoImgLp);
+
         TextView logo = new TextView(this);
         logo.setText("CINE BOX");
         logo.setTextColor(Color.parseColor("#E50914"));
-        logo.setTextSize(24f);
+        logo.setTextSize(22f);
         logo.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(logo);
-
-        TextView sub = new TextView(this);
-        sub.setText("  TV & Mobile");
-        sub.setTextColor(Color.parseColor("#9AA4B2"));
-        sub.setTextSize(14f);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        header.addView(sub, subLp);
+        header.addView(logo, logoLp);
 
         Button refreshBtn = new Button(this);
         refreshBtn.setText("Refresh");
@@ -137,12 +147,44 @@ public class MainActivity extends AppCompatActivity {
 
         root.addView(header);
 
+        // Search Bar
+        searchInput = new EditText(this);
+        searchInput.setHint("ဇာတ်ကား သို့မဟုတ် Series ရှာရန်...");
+        searchInput.setHintTextColor(Color.parseColor("#8A94A6"));
+        searchInput.setTextColor(Color.WHITE);
+        searchInput.setTextSize(14f);
+        searchInput.setSingleLine(true);
+        searchInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        GradientDrawable searchBg = new GradientDrawable();
+        searchBg.setColor(Color.parseColor("#1C2230"));
+        searchBg.setCornerRadius(dp(10));
+        searchBg.setStroke(dp(1), Color.parseColor("#323B4F"));
+        searchInput.setBackground(searchBg);
+
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchLp.bottomMargin = dp(10);
+        root.addView(searchInput, searchLp);
+
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                searchQuery = s == null ? "" : s.toString().trim().toLowerCase();
+                applyFilters();
+            }
+            @Override
+            public void afterTextChanged(Editable s) {}
+        });
+
         // Category Filter Bar
         HorizontalScrollView catScroll = new HorizontalScrollView(this);
         catScroll.setHorizontalScrollBarEnabled(false);
         categoryBar = new LinearLayout(this);
         categoryBar.setOrientation(LinearLayout.HORIZONTAL);
-        categoryBar.setPadding(0, dp(4), 0, dp(12));
+        categoryBar.setPadding(0, dp(2), 0, dp(10));
         catScroll.addView(categoryBar);
         root.addView(catScroll);
 
@@ -151,7 +193,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pbLp.gravity = Gravity.CENTER_HORIZONTAL;
-        pbLp.topMargin = dp(24);
+        pbLp.topMargin = dp(20);
         root.addView(progressBar, pbLp);
 
         statusText = new TextView(this);
@@ -165,9 +207,9 @@ public class MainActivity extends AppCompatActivity {
         // Movie / Series Grid
         gridView = new GridView(this);
         gridView.setNumColumns(GridView.AUTO_FIT);
-        gridView.setColumnWidth(dp(155));
-        gridView.setHorizontalSpacing(dp(14));
-        gridView.setVerticalSpacing(dp(16));
+        gridView.setColumnWidth(dp(150));
+        gridView.setHorizontalSpacing(dp(12));
+        gridView.setVerticalSpacing(dp(14));
         gridView.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         gridView.setSelector(createCardFocusDrawable());
         gridView.setDrawSelectorOnTop(true);
@@ -218,7 +260,6 @@ public class MainActivity extends AppCompatActivity {
                     items.add(item);
                 }
 
-                // Group series episodes together
                 Map<String, CatalogGroup> groupMap = new LinkedHashMap<>();
                 int movieIdx = 0;
                 for (MediaItem item : items) {
@@ -241,17 +282,31 @@ public class MainActivity extends AppCompatActivity {
                     g.episodes.add(item);
                 }
 
+                // Sort episodes numerically (e.g., ep-1, ep-2, ..., ep-10)
                 List<CatalogGroup> result = new ArrayList<>(groupMap.values());
+                for (CatalogGroup g : result) {
+                    if (g.episodes.size() > 1) {
+                        Collections.sort(g.episodes, (a, b) -> {
+                            int numA = extractEpisodeNumber(a);
+                            int numB = extractEpisodeNumber(b);
+                            if (numA != numB) {
+                                return Integer.compare(numA, numB);
+                            }
+                            return a.episode.compareToIgnoreCase(b.episode);
+                        });
+                    }
+                }
+
                 mainHandler.post(() -> {
                     allGroups.clear();
                     allGroups.addAll(result);
                     progressBar.setVisibility(View.GONE);
                     if (allGroups.isEmpty()) {
-                        statusText.setText("ဇာတ်ကားစာရင်း မတွေ့ပါ။ Sheet Share ကို 'Anyone with the link' ဖွင့်ထားကြောင်း စစ်ပါ။");
+                        statusText.setText("ဇာတ်ကားစာရင်း မတွေ့ပါ။");
                     } else {
                         statusText.setVisibility(View.GONE);
                         buildCategoryBar();
-                        applyCategoryFilter("All");
+                        applyFilters();
                         gridView.requestFocus();
                     }
                 });
@@ -263,6 +318,18 @@ public class MainActivity extends AppCompatActivity {
                 });
             }
         });
+    }
+
+    private int extractEpisodeNumber(MediaItem item) {
+        String source = !item.episode.isEmpty() ? item.episode : item.title;
+        Matcher m = NUMBER_PATTERN.matcher(source);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return Integer.MAX_VALUE;
     }
 
     private void buildCategoryBar() {
@@ -292,20 +359,45 @@ public class MainActivity extends AppCompatActivity {
             btn.setOnClickListener(v -> {
                 selectedCategory = cat;
                 buildCategoryBar();
-                applyCategoryFilter(cat);
+                applyFilters();
             });
             categoryBar.addView(btn);
         }
     }
 
-    private void applyCategoryFilter(String category) {
+    private void applyFilters() {
         filteredGroups.clear();
         for (CatalogGroup g : allGroups) {
-            if ("All".equals(category) || category.equalsIgnoreCase(g.category)) {
+            boolean matchesCategory = "All".equals(selectedCategory)
+                    || selectedCategory.equalsIgnoreCase(g.category);
+
+            boolean matchesSearch = searchQuery.isEmpty()
+                    || g.displayTitle.toLowerCase().contains(searchQuery)
+                    || g.category.toLowerCase().contains(searchQuery)
+                    || g.description.toLowerCase().contains(searchQuery);
+
+            if (!matchesSearch) {
+                for (MediaItem ep : g.episodes) {
+                    if (ep.title.toLowerCase().contains(searchQuery)
+                            || ep.episode.toLowerCase().contains(searchQuery)) {
+                        matchesSearch = true;
+                        break;
+                    }
+                }
+            }
+
+            if (matchesCategory && matchesSearch) {
                 filteredGroups.add(g);
             }
         }
         adapter.notifyDataSetChanged();
+
+        if (filteredGroups.isEmpty() && !allGroups.isEmpty()) {
+            statusText.setVisibility(View.VISIBLE);
+            statusText.setText("ရှာဖွေထားသော ဇာတ်ကား မတွေ့ပါ");
+        } else if (!allGroups.isEmpty()) {
+            statusText.setVisibility(View.GONE);
+        }
     }
 
     private void onGroupClicked(CatalogGroup group) {
@@ -314,13 +406,13 @@ public class MainActivity extends AppCompatActivity {
             for (int i = 0; i < group.episodes.size(); i++) {
                 MediaItem ep = group.episodes.get(i);
                 String epLabel = !ep.episode.isEmpty() ? ep.episode : ("Episode " + (i + 1));
-                labels[i] = ep.title + " — " + epLabel;
+                labels[i] = epLabel + " — " + ep.title;
             }
             new AlertDialog.Builder(this)
                     .setTitle(group.displayTitle)
                     .setItems(labels, (dialog, which) -> {
                         MediaItem chosen = group.episodes.get(which);
-                        playVideo(chosen.videoUrl, chosen.title + " " + chosen.episode);
+                        choosePlayerAndPlay(chosen.videoUrl, chosen.title + " (" + chosen.episode + ")");
                     })
                     .setNegativeButton("ပိတ်မည်", null)
                     .show();
@@ -330,23 +422,43 @@ public class MainActivity extends AppCompatActivity {
                 new AlertDialog.Builder(this)
                         .setTitle(movie.title)
                         .setMessage(movie.description)
-                        .setPositiveButton("VLC ဖြင့် ကြည့်မည်", (d, w) -> playVideo(movie.videoUrl, movie.title))
+                        .setPositiveButton("ကြည့်မည်", (d, w) -> choosePlayerAndPlay(movie.videoUrl, movie.title))
                         .setNegativeButton("ပိတ်မည်", null)
                         .show();
             } else {
-                playVideo(movie.videoUrl, movie.title);
+                choosePlayerAndPlay(movie.videoUrl, movie.title);
             }
         }
     }
 
-    private void playVideo(String url, String title) {
+    private void choosePlayerAndPlay(String url, String title) {
         if (url == null || url.trim().isEmpty()) {
             Toast.makeText(this, "ဗီဒီယိုလင့်ခ် မရှိပါ", Toast.LENGTH_SHORT).show();
             return;
         }
-        Uri videoUri = Uri.parse(url.trim());
+        String[] players = new String[]{
+                "Cine Box Player (Built-in)",
+                "VLC Player (External)"
+        };
+        new AlertDialog.Builder(this)
+                .setIcon(R.drawable.ic_launcher)
+                .setTitle("Video Player ရွေးချယ်ပါ")
+                .setItems(players, (dialog, which) -> {
+                    if (which == 0) {
+                        Intent intent = new Intent(this, PlayerActivity.class);
+                        intent.putExtra("video_url", url.trim());
+                        intent.putExtra("title", title);
+                        startActivity(intent);
+                    } else {
+                        playWithVlc(url.trim(), title);
+                    }
+                })
+                .setNegativeButton("မလုပ်တော့ပါ", null)
+                .show();
+    }
 
-        // 1. Try VLC Player first
+    private void playWithVlc(String url, String title) {
+        Uri videoUri = Uri.parse(url);
         try {
             Intent vlc = new Intent(Intent.ACTION_VIEW);
             vlc.setDataAndType(videoUri, "video/*");
@@ -357,38 +469,22 @@ public class MainActivity extends AppCompatActivity {
         } catch (ActivityNotFoundException ignored) {
         }
 
-        // 2. Fallback to any installed video player
         try {
             Intent anyPlayer = new Intent(Intent.ACTION_VIEW);
             anyPlayer.setDataAndType(videoUri, "video/*");
             startActivity(Intent.createChooser(anyPlayer, "Video Player ရွေးပါ"));
-            return;
-        } catch (ActivityNotFoundException ignored) {
-        }
-
-        // 3. Last fallback: browser / URL viewer
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, videoUri));
         } catch (Exception e) {
-            Toast.makeText(this, "Player ဖွင့်မရပါ: VLC သွင်းထားပေးပါ", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "VLC Player မရှိသေးပါ", Toast.LENGTH_LONG).show();
         }
     }
 
     private class CatalogAdapter extends BaseAdapter {
         @Override
-        public int getCount() {
-            return filteredGroups.size();
-        }
-
+        public int getCount() { return filteredGroups.size(); }
         @Override
-        public Object getItem(int position) {
-            return filteredGroups.get(position);
-        }
-
+        public Object getItem(int position) { return filteredGroups.get(position); }
         @Override
-        public long getItemId(int position) {
-            return position;
-        }
+        public long getItemId(int position) { return position; }
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
@@ -410,7 +506,7 @@ public class MainActivity extends AppCompatActivity {
                 posterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 posterView.setBackgroundColor(Color.parseColor("#262D3D"));
                 LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(195));
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(190));
                 card.addView(posterView, imgLp);
 
                 titleView = new TextView(MainActivity.this);
