@@ -1,8 +1,8 @@
 apply plugin: 'com.android.application'
 
 android {
+    namespace 'com.cinebox.tv'
     compileSdkVersion 33
-    buildToolsVersion "33.0.2"
 
     defaultConfig {
         applicationId "com.cinebox.tv"
