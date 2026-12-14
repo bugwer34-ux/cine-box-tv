@@ -2,6 +2,7 @@ package com.cinebox.tv;
 
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -12,7 +13,9 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.LruCache;
@@ -27,16 +30,20 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -44,6 +51,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -54,6 +62,10 @@ public class MainActivity extends AppCompatActivity {
     private static final String CSV_URL =
             "https://docs.google.com/spreadsheets/d/1H42JpKqm4I79wfHBA7QLGhoOarS8MVmk1-7mdFJO3J0/export?format=csv&gid=0";
 
+    private static final String AUTH_API_URL =
+            "https://script.google.com/macros/s/AKfycbwkqopX4DArZyqRHOZUnkTQpL_1jRox6FWJbWywWPF-scNfkjI3xdP22TTaLpmPI9TX6A/exec";
+
+    private static final String PREFS_NAME = "cinebox_auth_prefs";
     private static final Pattern NUMBER_PATTERN = Pattern.compile("(\\d+)");
 
     private final ExecutorService executor = Executors.newFixedThreadPool(4);
@@ -65,10 +77,18 @@ public class MainActivity extends AppCompatActivity {
     private String selectedCategory = "All";
     private String searchQuery = "";
 
+    // Auth state
+    private String currentEmail = "";
+    private boolean isPremium = false;
+    private String expireDate = "";
+    private String deviceId = "";
+
+    // Catalog UI
     private LinearLayout categoryBar;
     private GridView gridView;
     private ProgressBar progressBar;
     private TextView statusText;
+    private TextView accountBadge;
     private EditText searchInput;
     private CatalogAdapter adapter;
 
@@ -104,45 +124,360 @@ public class MainActivity extends AppCompatActivity {
             }
         };
 
-        setupUi();
-        loadCatalog();
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        deviceId = getOrCreateDeviceId(prefs);
+        currentEmail = prefs.getString("email", "");
+        isPremium = prefs.getBoolean("is_premium", false);
+        expireDate = prefs.getString("expire_date", "");
+
+        if (currentEmail.isEmpty()) {
+            showAuthScreen();
+        } else {
+            setupCatalogUi();
+            verifySessionAndLoadCatalog();
+        }
     }
 
-    private void setupUi() {
+    private String getOrCreateDeviceId(SharedPreferences prefs) {
+        String saved = prefs.getString("device_id", "");
+        if (!saved.isEmpty()) return saved;
+
+        String androidId = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+        String id = (androidId != null && !androidId.trim().isEmpty())
+                ? ("dev_" + androidId.trim())
+                : ("dev_" + UUID.randomUUID().toString().substring(0, 12));
+        prefs.edit().putString("device_id", id).apply();
+        return id;
+    }
+
+    // ==================== LOGIN / SIGN UP UI ====================
+
+    private void showAuthScreen() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Color.parseColor("#0F1117"));
+
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setGravity(Gravity.CENTER);
+        outer.setPadding(dp(24), dp(24), dp(24), dp(24));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(22), dp(24), dp(22), dp(24));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(Color.parseColor("#181D29"));
+        cardBg.setCornerRadius(dp(14));
+        cardBg.setStroke(dp(1), Color.parseColor("#2B3347"));
+        card.setBackground(cardBg);
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                Math.min(dp(380), getResources().getDisplayMetrics().widthPixels - dp(40)),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+
+        // Logo + Title
+        LinearLayout brandRow = new LinearLayout(this);
+        brandRow.setOrientation(LinearLayout.HORIZONTAL);
+        brandRow.setGravity(Gravity.CENTER);
+        brandRow.setPadding(0, 0, 0, dp(16));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_launcher);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        iconLp.rightMargin = dp(10);
+        brandRow.addView(icon, iconLp);
+
+        TextView brandText = new TextView(this);
+        brandText.setText("CINE BOX");
+        brandText.setTextColor(Color.parseColor("#E50914"));
+        brandText.setTextSize(24f);
+        brandText.setTypeface(Typeface.DEFAULT_BOLD);
+        brandRow.addView(brandText);
+        card.addView(brandRow);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Email ဖြင့် Login ဝင်ပါ သို့မဟုတ် အကောင့်အသစ် ဖွင့်ပါ");
+        subtitle.setTextColor(Color.parseColor("#9AA4B2"));
+        subtitle.setTextSize(13f);
+        subtitle.setGravity(Gravity.CENTER);
+        subtitle.setPadding(0, 0, 0, dp(18));
+        card.addView(subtitle);
+
+        // Email input
+        EditText emailInput = new EditText(this);
+        emailInput.setHint("Email လိပ်စာ (ဥပမာ- user@gmail.com)");
+        emailInput.setHintTextColor(Color.parseColor("#7D8799"));
+        emailInput.setTextColor(Color.WHITE);
+        emailInput.setTextSize(14f);
+        emailInput.setSingleLine(true);
+        emailInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        emailInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        emailInput.setBackground(createInputBg());
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inLp.bottomMargin = dp(12);
+        card.addView(emailInput, inLp);
+
+        // Password input
+        EditText passInput = new EditText(this);
+        passInput.setHint("Password (အနည်းဆုံး ၄ လုံး)");
+        passInput.setHintTextColor(Color.parseColor("#7D8799"));
+        passInput.setTextColor(Color.WHITE);
+        passInput.setTextSize(14f);
+        passInput.setSingleLine(true);
+        passInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        passInput.setBackground(createInputBg());
+        LinearLayout.LayoutParams passLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        passLp.bottomMargin = dp(16);
+        card.addView(passInput, passLp);
+
+        // Status / Error message
+        TextView authMsg = new TextView(this);
+        authMsg.setTextColor(Color.parseColor("#FF6B6B"));
+        authMsg.setTextSize(13f);
+        authMsg.setGravity(Gravity.CENTER);
+        authMsg.setVisibility(View.GONE);
+        authMsg.setPadding(0, 0, 0, dp(12));
+        card.addView(authMsg);
+
+        // ProgressBar
+        ProgressBar authProgress = new ProgressBar(this);
+        authProgress.setVisibility(View.GONE);
+        LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        apLp.gravity = Gravity.CENTER_HORIZONTAL;
+        apLp.bottomMargin = dp(12);
+        card.addView(authProgress, apLp);
+
+        // Login Button
+        Button loginBtn = new Button(this);
+        loginBtn.setText("Login ဝင်မည်");
+        loginBtn.setTextColor(Color.WHITE);
+        loginBtn.setTextSize(15f);
+        loginBtn.setAllCaps(false);
+        loginBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        loginBtn.setBackground(createButtonSelector(true));
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        btnLp.bottomMargin = dp(10);
+        card.addView(loginBtn, btnLp);
+
+        // Register Button
+        Button registerBtn = new Button(this);
+        registerBtn.setText("အကောင့်အသစ် ဖွင့်မည် (Sign Up)");
+        registerBtn.setTextColor(Color.WHITE);
+        registerBtn.setTextSize(14f);
+        registerBtn.setAllCaps(false);
+        registerBtn.setBackground(createButtonSelector(false));
+        LinearLayout.LayoutParams regLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        card.addView(registerBtn, regLp);
+
+        loginBtn.setOnClickListener(v -> performAuth("login", emailInput, passInput, authMsg, authProgress, loginBtn, registerBtn));
+        registerBtn.setOnClickListener(v -> performAuth("register", emailInput, passInput, authMsg, authProgress, loginBtn, registerBtn));
+
+        outer.addView(card, cardLp);
+        scroll.addView(outer);
+        setContentView(scroll);
+    }
+
+    private void performAuth(String action, EditText emailInput, EditText passInput,
+                             TextView authMsg, ProgressBar authProgress,
+                             Button loginBtn, Button registerBtn) {
+        String email = emailInput.getText().toString().trim().toLowerCase();
+        String pass = passInput.getText().toString().trim();
+
+        if (email.isEmpty() || !email.contains("@")) {
+            authMsg.setText("Email လိပ်စာ မှန်ကန်စွာ ထည့်ပါ");
+            authMsg.setVisibility(View.VISIBLE);
+            return;
+        }
+        if (pass.length() < 4) {
+            authMsg.setText("Password အနည်းဆုံး ၄ လုံး ထည့်ပါ");
+            authMsg.setVisibility(View.VISIBLE);
+            return;
+        }
+
+        authMsg.setVisibility(View.GONE);
+        authProgress.setVisibility(View.VISIBLE);
+        loginBtn.setEnabled(false);
+        registerBtn.setEnabled(false);
+
+        executor.execute(() -> {
+            try {
+                String url = AUTH_API_URL
+                        + "?action=" + URLEncoder.encode(action, "UTF-8")
+                        + "&email=" + URLEncoder.encode(email, "UTF-8")
+                        + "&password=" + URLEncoder.encode(pass, "UTF-8")
+                        + "&device_id=" + URLEncoder.encode(deviceId, "UTF-8");
+
+                String jsonStr = new String(downloadBytes(url), "UTF-8");
+                JSONObject obj = new JSONObject(jsonStr);
+                boolean ok = obj.optBoolean("ok", false);
+                String msg = obj.optString("message", "");
+
+                if (ok) {
+                    boolean prem = obj.optBoolean("is_premium", false);
+                    String exp = obj.optString("expire_date", "");
+                    saveSession(email, prem, exp);
+
+                    mainHandler.post(() -> {
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                        setupCatalogUi();
+                        loadCatalog();
+                    });
+                } else {
+                    mainHandler.post(() -> {
+                        authProgress.setVisibility(View.GONE);
+                        loginBtn.setEnabled(true);
+                        registerBtn.setEnabled(true);
+                        authMsg.setText(msg.isEmpty() ? "မအောင်မြင်ပါ" : msg);
+                        authMsg.setVisibility(View.VISIBLE);
+                    });
+                }
+            } catch (Exception e) {
+                mainHandler.post(() -> {
+                    authProgress.setVisibility(View.GONE);
+                    loginBtn.setEnabled(true);
+                    registerBtn.setEnabled(true);
+                    authMsg.setText("ချိတ်ဆက်မရပါ: " + e.getMessage());
+                    authMsg.setVisibility(View.VISIBLE);
+                });
+            }
+        });
+    }
+
+    private void verifySessionAndLoadCatalog() {
+        updateAccountBadge();
+        loadCatalog();
+
+        executor.execute(() -> {
+            try {
+                String url = AUTH_API_URL
+                        + "?action=check"
+                        + "&email=" + URLEncoder.encode(currentEmail, "UTF-8")
+                        + "&device_id=" + URLEncoder.encode(deviceId, "UTF-8");
+
+                String jsonStr = new String(downloadBytes(url), "UTF-8");
+                JSONObject obj = new JSONObject(jsonStr);
+                boolean ok = obj.optBoolean("ok", false);
+
+                if (ok) {
+                    boolean prem = obj.optBoolean("is_premium", false);
+                    String exp = obj.optString("expire_date", "");
+                    saveSession(currentEmail, prem, exp);
+                    mainHandler.post(this::updateAccountBadge);
+                } else {
+                    String msg = obj.optString("message", "Session ကုန်ဆုံးသွားပါပြီ");
+                    clearSession();
+                    mainHandler.post(() -> {
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                        showAuthScreen();
+                    });
+                }
+            } catch (Exception ignored) {
+                // Keep cached session if temporarily offline
+            }
+        });
+    }
+
+    private void performLogout() {
+        final String emailToLogout = currentEmail;
+        Toast.makeText(this, "Logout ထွက်နေပါသည်...", Toast.LENGTH_SHORT).show();
+
+        executor.execute(() -> {
+            try {
+                String url = AUTH_API_URL
+                        + "?action=logout"
+                        + "&email=" + URLEncoder.encode(emailToLogout, "UTF-8")
+                        + "&device_id=" + URLEncoder.encode(deviceId, "UTF-8");
+                downloadBytes(url);
+            } catch (Exception ignored) {
+            }
+            clearSession();
+            mainHandler.post(() -> {
+                Toast.makeText(this, "Logout ထွက်ပြီးပါပြီ", Toast.LENGTH_SHORT).show();
+                showAuthScreen();
+            });
+        });
+    }
+
+    private void saveSession(String email, boolean prem, String exp) {
+        currentEmail = email;
+        isPremium = prem;
+        expireDate = exp == null ? "" : exp;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString("email", currentEmail)
+                .putBoolean("is_premium", isPremium)
+                .putString("expire_date", expireDate)
+                .apply();
+    }
+
+    private void clearSession() {
+        currentEmail = "";
+        isPremium = false;
+        expireDate = "";
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .remove("email")
+                .remove("is_premium")
+                .remove("expire_date")
+                .apply();
+    }
+
+    // ==================== CATALOG UI ====================
+
+    private void setupCatalogUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0F1117"));
         root.setPadding(dp(16), dp(14), dp(16), dp(10));
 
-        // Top Header with Icon
+        // Top Header
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, 0, 0, dp(10));
+        header.setPadding(0, 0, 0, dp(8));
 
         ImageView logoImg = new ImageView(this);
         logoImg.setImageResource(R.drawable.ic_launcher);
-        LinearLayout.LayoutParams logoImgLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        logoImgLp.rightMargin = dp(10);
+        LinearLayout.LayoutParams logoImgLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        logoImgLp.rightMargin = dp(8);
         header.addView(logoImg, logoImgLp);
 
         TextView logo = new TextView(this);
         logo.setText("CINE BOX");
         logo.setTextColor(Color.parseColor("#E50914"));
-        logo.setTextSize(22f);
+        logo.setTextSize(20f);
         logo.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(logo, logoLp);
 
+        // Account Badge (Click to see info / Logout)
+        accountBadge = new TextView(this);
+        accountBadge.setTextSize(12f);
+        accountBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        accountBadge.setPadding(dp(10), dp(6), dp(10), dp(6));
+        accountBadge.setFocusable(true);
+        accountBadge.setClickable(true);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        badgeLp.rightMargin = dp(8);
+        accountBadge.setOnClickListener(v -> showAccountDialog());
+        header.addView(accountBadge, badgeLp);
+        updateAccountBadge();
+
         Button refreshBtn = new Button(this);
         refreshBtn.setText("Refresh");
         refreshBtn.setTextColor(Color.WHITE);
-        refreshBtn.setTextSize(13f);
+        refreshBtn.setTextSize(12f);
         refreshBtn.setAllCaps(false);
-        refreshBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        refreshBtn.setPadding(dp(12), dp(4), dp(12), dp(4));
         refreshBtn.setBackground(createButtonSelector(false));
-        refreshBtn.setOnClickListener(v -> loadCatalog());
+        refreshBtn.setOnClickListener(v -> verifySessionAndLoadCatalog());
         header.addView(refreshBtn);
 
         root.addView(header);
@@ -155,12 +490,7 @@ public class MainActivity extends AppCompatActivity {
         searchInput.setTextSize(14f);
         searchInput.setSingleLine(true);
         searchInput.setPadding(dp(14), dp(10), dp(14), dp(10));
-
-        GradientDrawable searchBg = new GradientDrawable();
-        searchBg.setColor(Color.parseColor("#1C2230"));
-        searchBg.setCornerRadius(dp(10));
-        searchBg.setStroke(dp(1), Color.parseColor("#323B4F"));
-        searchInput.setBackground(searchBg);
+        searchInput.setBackground(createInputBg());
 
         LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -231,6 +561,36 @@ public class MainActivity extends AppCompatActivity {
         setContentView(root);
     }
 
+    private void updateAccountBadge() {
+        if (accountBadge == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        if (isPremium) {
+            accountBadge.setText("★ PREMIUM");
+            accountBadge.setTextColor(Color.BLACK);
+            bg.setColor(Color.parseColor("#F5C518"));
+        } else {
+            accountBadge.setText("FREE");
+            accountBadge.setTextColor(Color.WHITE);
+            bg.setColor(Color.parseColor("#394256"));
+        }
+        accountBadge.setBackground(bg);
+    }
+
+    private void showAccountDialog() {
+        String statusStr = isPremium
+                ? ("Premium Account (သက်တမ်းကုန်ရက်: " + expireDate + ")")
+                : "Free (ရိုးရိုး) Account";
+
+        new AlertDialog.Builder(this)
+                .setIcon(R.drawable.ic_launcher)
+                .setTitle("အကောင့် အချက်အလက်")
+                .setMessage("Email: " + currentEmail + "\nအဆင့်အတန်း: " + statusStr)
+                .setPositiveButton("Logout ထွက်မည်", (d, w) -> performLogout())
+                .setNegativeButton("ပိတ်မည်", null)
+                .show();
+    }
+
     private void loadCatalog() {
         progressBar.setVisibility(View.VISIBLE);
         statusText.setVisibility(View.VISIBLE);
@@ -282,16 +642,13 @@ public class MainActivity extends AppCompatActivity {
                     g.episodes.add(item);
                 }
 
-                // Sort episodes numerically (e.g., ep-1, ep-2, ..., ep-10)
                 List<CatalogGroup> result = new ArrayList<>(groupMap.values());
                 for (CatalogGroup g : result) {
                     if (g.episodes.size() > 1) {
                         Collections.sort(g.episodes, (a, b) -> {
                             int numA = extractEpisodeNumber(a);
                             int numB = extractEpisodeNumber(b);
-                            if (numA != numB) {
-                                return Integer.compare(numA, numB);
-                            }
+                            if (numA != numB) return Integer.compare(numA, numB);
                             return a.episode.compareToIgnoreCase(b.episode);
                         });
                     }
@@ -337,9 +694,7 @@ public class MainActivity extends AppCompatActivity {
         Set<String> categories = new LinkedHashSet<>();
         categories.add("All");
         for (CatalogGroup g : allGroups) {
-            if (!g.category.isEmpty()) {
-                categories.add(g.category);
-            }
+            if (!g.category.isEmpty()) categories.add(g.category);
         }
 
         for (final String cat : categories) {
@@ -386,9 +741,7 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
 
-            if (matchesCategory && matchesSearch) {
-                filteredGroups.add(g);
-            }
+            if (matchesCategory && matchesSearch) filteredGroups.add(g);
         }
         adapter.notifyDataSetChanged();
 
@@ -401,6 +754,21 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void onGroupClicked(CatalogGroup group) {
+        // Free Account: show description/info only, NO watch/play buttons
+        if (!isPremium) {
+            String desc = !group.description.isEmpty() ? (group.description + "\n\n") : "";
+            String info = desc + "★ Premium Account ဖြစ်မှသာ ဇာတ်ကားကြည့်ရှုနိုင်ပါမည်။\n"
+                    + "Premium ဝယ်ယူရန် Admin ထံ ဆက်သွယ်ပါ။";
+            new AlertDialog.Builder(this)
+                    .setIcon(R.drawable.ic_launcher)
+                    .setTitle(group.displayTitle)
+                    .setMessage(info)
+                    .setNegativeButton("ပိတ်မည်", null)
+                    .show();
+            return;
+        }
+
+        // Premium Account: Full access
         if (group.isSeries || group.episodes.size() > 1) {
             String[] labels = new String[group.episodes.size()];
             for (int i = 0; i < group.episodes.size(); i++) {
@@ -468,7 +836,6 @@ public class MainActivity extends AppCompatActivity {
             return;
         } catch (ActivityNotFoundException ignored) {
         }
-
         try {
             Intent anyPlayer = new Intent(Intent.ACTION_VIEW);
             anyPlayer.setDataAndType(videoUri, "video/*");
@@ -554,7 +921,6 @@ public class MainActivity extends AppCompatActivity {
                     loadPosterAsync(g.poster, posterView);
                 }
             }
-
             return card;
         }
     }
@@ -578,9 +944,7 @@ public class MainActivity extends AppCompatActivity {
                 if (bmp != null) {
                     imageCache.put(url, bmp);
                     mainHandler.post(() -> {
-                        if (url.equals(target.getTag())) {
-                            target.setImageBitmap(bmp);
-                        }
+                        if (url.equals(target.getTag())) target.setImageBitmap(bmp);
                     });
                 }
             } catch (Exception ignored) {
@@ -590,7 +954,7 @@ public class MainActivity extends AppCompatActivity {
 
     private byte[] downloadBytes(String urlStr) throws Exception {
         String currentUrl = urlStr;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(15000);
@@ -612,9 +976,7 @@ public class MainActivity extends AppCompatActivity {
                      ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                     byte[] buf = new byte[8192];
                     int n;
-                    while ((n = is.read(buf)) != -1) {
-                        out.write(buf, 0, n);
-                    }
+                    while ((n = is.read(buf)) != -1) out.write(buf, 0, n);
                     return out.toByteArray();
                 } finally {
                     conn.disconnect();
@@ -652,7 +1014,7 @@ public class MainActivity extends AppCompatActivity {
                     row.add(cell.toString().trim());
                     cell.setLength(0);
                 } else if (c == '\r') {
-                    // skip CR
+                    // skip
                 } else if (c == '\n') {
                     row.add(cell.toString().trim());
                     rows.add(row);
@@ -672,6 +1034,14 @@ public class MainActivity extends AppCompatActivity {
 
     private String getCol(List<String> row, int idx) {
         return idx < row.size() ? row.get(idx).trim() : "";
+    }
+
+    private GradientDrawable createInputBg() {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#1C2230"));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.parseColor("#323B4F"));
+        return bg;
     }
 
     private StateListDrawable createCardFocusDrawable() {
