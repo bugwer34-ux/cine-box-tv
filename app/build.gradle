@@ -8,14 +8,34 @@ android {
         applicationId "com.cinebox.tv"
         minSdkVersion 19
         targetSdkVersion 28
-        versionCode 1
-        versionName "1.0"
+        versionCode ((System.getenv("GITHUB_RUN_NUMBER") ?: "2").toInteger())
+        versionName "1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
         multiDexEnabled true
     }
 
+    signingConfigs {
+        cinebox {
+            def ksFile = file("cinebox.jks")
+            if (ksFile.exists()) {
+                storeFile ksFile
+                storePassword "cinebox123"
+                keyAlias "cinebox"
+                keyPassword "cinebox123"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (file("cinebox.jks").exists()) {
+                signingConfig signingConfigs.cinebox
+            }
+        }
         release {
             minifyEnabled false
+            if (file("cinebox.jks").exists()) {
+                signingConfig signingConfigs.cinebox
+            }
         }
     }
 
