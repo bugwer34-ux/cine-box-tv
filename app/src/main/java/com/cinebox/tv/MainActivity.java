@@ -65,9 +65,29 @@ public class MainActivity extends AppCompatActivity {
     private static final String AUTH_API_URL =
             "https://script.google.com/macros/s/AKfycbwkqopX4DArZyqRHOZUnkTQpL_1jRox6FWJbWywWPF-scNfkjI3xdP22TTaLpmPI9TX6A/exec";
 
-    // Google Sheet ထဲမှာ .m3u လင့်ခ် မထည့်ရသေးရင် အလိုအလျောက် ဖတ်ပြမည့် Default Playlist
-    private static final String DEFAULT_M3U_URL =
-            "https://iptv-org.github.io/iptv/countries/mm.m3u";
+    // Default Live TV Playlists (Myanmar + International Categories)
+    private static final String[][] DEFAULT_LIVE_PLAYLISTS = new String[][]{
+            {"Myanmar TV", "https://iptv-org.github.io/iptv/countries/mm.m3u", "0"},
+            {"Movies Live", "https://iptv-org.github.io/iptv/categories/movies.m3u", "45"},
+            {"Sports", "https://iptv-org.github.io/iptv/categories/sports.m3u", "45"},
+            {"Documentary", "https://iptv-org.github.io/iptv/categories/documentary.m3u", "45"}
+    };
+
+    private static final String[] POPULAR_MOVIE_KEYWORDS = {
+            "movie", "cinema", "film", "action", "hollywood", "pluto", "plex", "rakuten",
+            "hbo", "cinemax", "paramount", "sony", "star", "mgm", "amc", "thriller", "sci-fi", "horror", "asian"
+    };
+    private static final String[] POPULAR_SPORT_KEYWORDS = {
+            "football", "soccer", "fifa", "sport", "ufc", "boxing", "wwe", "fight",
+            "bein", "espn", "eurosport", "fox", "red bull", "motogp", "racing", "tennis", "golf", "nba", "premier"
+    };
+    private static final String[] POPULAR_DOC_KEYWORDS = {
+            "national geographic", "nat geo", "discovery", "history", "nature", "wild",
+            "animal", "documentary", "science", "earth", "bbc", "smithsonian", "curiosity", "travel", "crime"
+    };
+
+    private static final int SECTION_MOVIES = 0;
+    private static final int SECTION_LIVE = 1;
 
     private static final String PREFS_NAME = "cinebox_auth_prefs";
     private static final Pattern NUMBER_PATTERN = Pattern.compile("(\\d+)");
@@ -78,10 +98,17 @@ public class MainActivity extends AppCompatActivity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private LruCache<String, Bitmap> imageCache;
 
-    private final List<CatalogGroup> allGroups = new ArrayList<>();
+    // Separated Lists
+    private final List<CatalogGroup> movieGroups = new ArrayList<>();
+    private final List<CatalogGroup> liveGroups = new ArrayList<>();
     private final List<CatalogGroup> filteredGroups = new ArrayList<>();
-    private String selectedCategory = "All";
+
+    private int activeSection = SECTION_MOVIES;
+    private String selectedMovieCategory = "All";
+    private String selectedLiveCategory = "All";
     private String searchQuery = "";
+    private boolean isLoadingMovies = false;
+    private boolean isLoadingLive = false;
 
     // Auth state
     private String currentEmail = "";
@@ -90,6 +117,8 @@ public class MainActivity extends AppCompatActivity {
     private String deviceId = "";
 
     // Catalog UI
+    private Button moviesTabBtn;
+    private Button liveTabBtn;
     private LinearLayout categoryBar;
     private GridView gridView;
     private ProgressBar progressBar;
@@ -434,10 +463,11 @@ public class MainActivity extends AppCompatActivity {
         root.setBackgroundColor(Color.parseColor("#0F1117"));
         root.setPadding(dp(16), dp(14), dp(16), dp(10));
 
+        // Top Header
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, 0, 0, dp(8));
+        header.setPadding(0, 0, 0, dp(10));
 
         ImageView logoImg = new ImageView(this);
         logoImg.setImageResource(R.drawable.ic_launcher);
@@ -479,8 +509,37 @@ public class MainActivity extends AppCompatActivity {
 
         root.addView(header);
 
+        // Main Section Switcher: Movies & Series | Live TV (Free)
+        LinearLayout sectionBar = new LinearLayout(this);
+        sectionBar.setOrientation(LinearLayout.HORIZONTAL);
+        sectionBar.setPadding(0, 0, 0, dp(10));
+
+        moviesTabBtn = new Button(this);
+        moviesTabBtn.setText("Movies & Series");
+        moviesTabBtn.setTextColor(Color.WHITE);
+        moviesTabBtn.setTextSize(14f);
+        moviesTabBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        moviesTabBtn.setAllCaps(false);
+        LinearLayout.LayoutParams mTabLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        mTabLp.rightMargin = dp(8);
+        moviesTabBtn.setOnClickListener(v -> switchSection(SECTION_MOVIES));
+        sectionBar.addView(moviesTabBtn, mTabLp);
+
+        liveTabBtn = new Button(this);
+        liveTabBtn.setText("Live TV (Free)");
+        liveTabBtn.setTextColor(Color.WHITE);
+        liveTabBtn.setTextSize(14f);
+        liveTabBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        liveTabBtn.setAllCaps(false);
+        LinearLayout.LayoutParams lTabLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        liveTabBtn.setOnClickListener(v -> switchSection(SECTION_LIVE));
+        sectionBar.addView(liveTabBtn, lTabLp);
+
+        root.addView(sectionBar);
+
+        // Search Bar
         searchInput = new EditText(this);
-        searchInput.setHint("ဇာတ်ကား၊ Series သို့မဟုတ် TV လိုင်း ရှာရန်...");
+        searchInput.setHint("ဇာတ်ကား သို့မဟုတ် Series ရှာရန်...");
         searchInput.setHintTextColor(Color.parseColor("#8A94A6"));
         searchInput.setTextColor(Color.WHITE);
         searchInput.setTextSize(14f);
@@ -505,6 +564,7 @@ public class MainActivity extends AppCompatActivity {
             public void afterTextChanged(Editable s) {}
         });
 
+        // Category Filter Bar
         HorizontalScrollView catScroll = new HorizontalScrollView(this);
         catScroll.setHorizontalScrollBarEnabled(false);
         categoryBar = new LinearLayout(this);
@@ -513,6 +573,7 @@ public class MainActivity extends AppCompatActivity {
         catScroll.addView(categoryBar);
         root.addView(catScroll);
 
+        // Loading & Status
         progressBar = new ProgressBar(this);
         LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -525,9 +586,10 @@ public class MainActivity extends AppCompatActivity {
         statusText.setTextSize(15f);
         statusText.setGravity(Gravity.CENTER);
         statusText.setPadding(dp(16), dp(12), dp(16), dp(12));
-        statusText.setText("ဇာတ်ကားနှင့် TV လိုင်းများ ရယူနေပါသည်...");
+        statusText.setText("ဇာတ်ကားစာရင်း ရယူနေပါသည်...");
         root.addView(statusText);
 
+        // Grid
         gridView = new GridView(this);
         gridView.setNumColumns(GridView.AUTO_FIT);
         gridView.setColumnWidth(dp(150));
@@ -552,6 +614,26 @@ public class MainActivity extends AppCompatActivity {
         root.addView(gridView, gridLp);
 
         setContentView(root);
+        updateSectionTabsUi();
+    }
+
+    private void switchSection(int newSection) {
+        if (activeSection == newSection) return;
+        activeSection = newSection;
+        updateSectionTabsUi();
+        buildCategoryBar();
+        applyFilters();
+    }
+
+    private void updateSectionTabsUi() {
+        if (moviesTabBtn == null || liveTabBtn == null) return;
+        moviesTabBtn.setBackground(createTabSelector(activeSection == SECTION_MOVIES));
+        liveTabBtn.setBackground(createTabSelector(activeSection == SECTION_LIVE));
+        if (searchInput != null) {
+            searchInput.setHint(activeSection == SECTION_LIVE
+                    ? "Live TV လိုင်းနာမည် ရှာရန်..."
+                    : "ဇာတ်ကား သို့မဟုတ် Series ရှာရန်...");
+        }
     }
 
     private void updateAccountBadge() {
@@ -573,7 +655,7 @@ public class MainActivity extends AppCompatActivity {
     private void showAccountDialog() {
         String statusStr = isPremium
                 ? ("Premium Account (သက်တမ်းကုန်ရက်: " + expireDate + ")")
-                : "Free (ရိုးရိုး) Account";
+                : "Free (ရိုးရိုး) Account — Live TV အခမဲ့ ကြည့်ရှုနိုင်သည်";
 
         new AlertDialog.Builder(this)
                 .setIcon(R.drawable.ic_launcher)
@@ -584,20 +666,25 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
+    // ==================== DATA LOADING ====================
+
     private void loadCatalog() {
-        progressBar.setVisibility(View.VISIBLE);
-        statusText.setVisibility(View.VISIBLE);
-        statusText.setText("ဇာတ်ကားနှင့် TV လိုင်းများ ရယူနေပါသည်...");
+        isLoadingMovies = true;
+        isLoadingLive = true;
+        updateLoadingUi();
 
         executor.execute(() -> {
+            final List<CatalogGroup> parsedMovies = new ArrayList<>();
+            final List<CatalogGroup> sheetLiveItems = new ArrayList<>();
+            final List<String[]> customM3uSources = new ArrayList<>();
+            String movieError = null;
+
             try {
                 byte[] bytes = downloadBytes(CSV_URL);
                 String csvText = new String(bytes, "UTF-8");
                 List<List<String>> rows = parseCsv(csvText);
 
-                List<MediaItem> items = new ArrayList<>();
-                List<String[]> m3uSources = new ArrayList<>();
-
+                List<MediaItem> vodItems = new ArrayList<>();
                 for (int i = 1; i < rows.size(); i++) {
                     List<String> r = rows.get(i);
                     String title = getCol(r, 0);
@@ -614,21 +701,25 @@ public class MainActivity extends AppCompatActivity {
                     item.episode = getCol(r, 6);
 
                     if (isM3uPlaylistRow(item)) {
-                        String catName = item.category.isEmpty() ? "Live TV" : item.category;
-                        m3uSources.add(new String[]{item.videoUrl.trim(), catName});
+                        String catName = item.category.isEmpty() ? "Myanmar TV" : item.category;
+                        customM3uSources.add(new String[]{catName, item.videoUrl.trim(), "0"});
+                    } else if (isSingleLiveRow(item)) {
+                        CatalogGroup lg = new CatalogGroup();
+                        lg.displayTitle = item.title;
+                        lg.category = item.category.isEmpty() ? "Myanmar TV" : item.category;
+                        lg.poster = item.poster;
+                        lg.description = item.description.isEmpty() ? "Live TV" : item.description;
+                        lg.isLive = true;
+                        lg.episodes.add(item);
+                        sheetLiveItems.add(lg);
                     } else {
-                        items.add(item);
+                        vodItems.add(item);
                     }
-                }
-
-                // Sheet ထဲမှာ .m3u လင့်ခ် မထည့်ထားရင် Default Myanmar M3U ကို အလိုအလျောက် ဖတ်မည်
-                if (m3uSources.isEmpty() && !DEFAULT_M3U_URL.isEmpty()) {
-                    m3uSources.add(new String[]{DEFAULT_M3U_URL, "Live TV"});
                 }
 
                 Map<String, CatalogGroup> groupMap = new LinkedHashMap<>();
                 int movieIdx = 0;
-                for (MediaItem item : items) {
+                for (MediaItem item : vodItems) {
                     boolean hasSeries = !item.series.isEmpty();
                     String key = hasSeries ? ("SERIES::" + item.series.toLowerCase()) : ("MOVIE::" + (movieIdx++));
                     CatalogGroup g = groupMap.get(key);
@@ -648,8 +739,8 @@ public class MainActivity extends AppCompatActivity {
                     g.episodes.add(item);
                 }
 
-                List<CatalogGroup> result = new ArrayList<>(groupMap.values());
-                for (CatalogGroup g : result) {
+                parsedMovies.addAll(groupMap.values());
+                for (CatalogGroup g : parsedMovies) {
                     if (g.episodes.size() > 1) {
                         Collections.sort(g.episodes, (a, b) -> {
                             int numA = extractEpisodeNumber(a);
@@ -659,41 +750,59 @@ public class MainActivity extends AppCompatActivity {
                         });
                     }
                 }
-
-                // M3U Playlist လင့်ခ်များမှ Live TV လိုင်းများကို အလိုအလျောက် ခွဲထုတ်ပေါင်းထည့်ခြင်း
-                for (String[] src : m3uSources) {
-                    try {
-                        List<CatalogGroup> liveChannels = loadM3uPlaylist(src[0], src[1]);
-                        result.addAll(liveChannels);
-                    } catch (Exception ignored) {
-                        // M3U လင့်ခ်တစ်ခု ချိတ်မရရင်လည်း ကျန်ဇာတ်ကားများ ပုံမှန်ဆက်ပေါ်နေစေရန်
-                    }
-                }
-
-                mainHandler.post(() -> {
-                    allGroups.clear();
-                    allGroups.addAll(result);
-                    progressBar.setVisibility(View.GONE);
-                    if (allGroups.isEmpty()) {
-                        statusText.setText("ဇာတ်ကားစာရင်း မတွေ့ပါ။");
-                    } else {
-                        statusText.setVisibility(View.GONE);
-                        buildCategoryBar();
-                        applyFilters();
-                        gridView.requestFocus();
-                    }
-                });
             } catch (Exception e) {
-                mainHandler.post(() -> {
-                    progressBar.setVisibility(View.GONE);
-                    statusText.setVisibility(View.VISIBLE);
-                    statusText.setText("ချိတ်ဆက်မရပါ: " + e.getMessage());
-                });
+                movieError = e.getMessage();
             }
+
+            final String finalMovieError = movieError;
+            mainHandler.post(() -> {
+                movieGroups.clear();
+                movieGroups.addAll(parsedMovies);
+                liveGroups.clear();
+                liveGroups.addAll(sheetLiveItems);
+                isLoadingMovies = false;
+                buildCategoryBar();
+                applyFilters();
+                if (finalMovieError != null && activeSection == SECTION_MOVIES) {
+                    statusText.setVisibility(View.VISIBLE);
+                    statusText.setText("ချိတ်ဆက်မရပါ: " + finalMovieError);
+                } else if (activeSection == SECTION_MOVIES) {
+                    gridView.requestFocus();
+                }
+            });
+
+            // Load M3U Live TV Playlists in background (Custom Sheet M3Us + Default Categories)
+            List<String[]> allM3u = new ArrayList<>();
+            allM3u.addAll(customM3uSources);
+            for (String[] def : DEFAULT_LIVE_PLAYLISTS) {
+                allM3u.add(def);
+            }
+
+            final List<CatalogGroup> fetchedLive = new ArrayList<>(sheetLiveItems);
+            for (String[] src : allM3u) {
+                try {
+                    String catName = src[0];
+                    String url = src[1];
+                    int maxItems = Integer.parseInt(src[2]);
+                    List<CatalogGroup> channels = loadM3uPlaylist(url, catName, maxItems);
+                    fetchedLive.addAll(channels);
+                } catch (Exception ignored) {
+                }
+            }
+
+            mainHandler.post(() -> {
+                liveGroups.clear();
+                liveGroups.addAll(fetchedLive);
+                isLoadingLive = false;
+                if (activeSection == SECTION_LIVE) {
+                    buildCategoryBar();
+                    applyFilters();
+                } else {
+                    updateLoadingUi();
+                }
+            });
         });
     }
-
-    // ==================== M3U PLAYLIST PARSER ====================
 
     private boolean isM3uPlaylistRow(MediaItem item) {
         if (item.videoUrl == null || item.videoUrl.trim().isEmpty()) return false;
@@ -705,14 +814,26 @@ public class MainActivity extends AppCompatActivity {
         return pathOnly.endsWith(".m3u") || lower.contains("type=m3u");
     }
 
-    private List<CatalogGroup> loadM3uPlaylist(String m3uUrl, String categoryName) throws Exception {
-        List<CatalogGroup> channels = new ArrayList<>();
+    private boolean isSingleLiveRow(MediaItem item) {
+        if ("live".equalsIgnoreCase(item.series.trim())) return true;
+        String cat = item.category.trim().toLowerCase();
+        if (cat.equals("live tv") || cat.equals("myanmar tv") || cat.equals("live")) return true;
+        String url = item.videoUrl.trim().toLowerCase();
+        return url.contains(".m3u8");
+    }
+
+    private List<CatalogGroup> loadM3uPlaylist(String m3uUrl, String categoryName, int maxItems) throws Exception {
+        List<CatalogGroup> priorityList = new ArrayList<>();
+        List<CatalogGroup> normalList = new ArrayList<>();
+        Set<String> seenUrls = new LinkedHashSet<>();
+
         String content = new String(downloadBytes(m3uUrl), "UTF-8");
         String[] lines = content.split("\\r?\\n");
 
         String pendingTitle = "";
         String pendingLogo = "";
         String pendingGroup = "";
+        boolean isMyanmar = "Myanmar TV".equalsIgnoreCase(categoryName);
 
         for (String rawLine : lines) {
             String line = rawLine.trim();
@@ -723,16 +844,32 @@ public class MainActivity extends AppCompatActivity {
                 pendingLogo = extractAttr(line, TVG_LOGO_PATTERN);
                 pendingGroup = extractAttr(line, GROUP_TITLE_PATTERN);
             } else if (line.startsWith("#")) {
-                // Skip #EXTM3U, #EXTVLCOPT, #KODIPROP, etc.
+                // Skip metadata lines
             } else if (line.startsWith("http://") || line.startsWith("https://")) {
-                String chName = pendingTitle.isEmpty() ? ("Channel " + (channels.size() + 1)) : pendingTitle;
+                String lowerTitle = pendingTitle.toLowerCase();
+                // International list တွေမှာ Geo-blocked / Not 24/7 လိုင်းတွေကို ဖယ်ထုတ်မည်
+                if (!isMyanmar && (lowerTitle.contains("geo-blocked") || lowerTitle.contains("not 24/7"))) {
+                    pendingTitle = "";
+                    pendingLogo = "";
+                    pendingGroup = "";
+                    continue;
+                }
+                if (seenUrls.contains(line)) {
+                    pendingTitle = "";
+                    pendingLogo = "";
+                    pendingGroup = "";
+                    continue;
+                }
+                seenUrls.add(line);
+
+                String chName = pendingTitle.isEmpty() ? ("Channel " + (seenUrls.size())) : pendingTitle;
 
                 MediaItem item = new MediaItem();
                 item.title = chName;
                 item.category = categoryName;
                 item.poster = pendingLogo;
                 item.videoUrl = line;
-                item.description = pendingGroup.isEmpty() ? "Live TV" : ("Live TV • " + pendingGroup);
+                item.description = pendingGroup.isEmpty() ? categoryName : (categoryName + " • " + pendingGroup);
 
                 CatalogGroup g = new CatalogGroup();
                 g.displayTitle = chName;
@@ -741,14 +878,42 @@ public class MainActivity extends AppCompatActivity {
                 g.description = item.description;
                 g.isLive = true;
                 g.episodes.add(item);
-                channels.add(g);
+
+                if (maxItems > 0 && isPopularChannel(chName, categoryName)) {
+                    priorityList.add(g);
+                } else {
+                    normalList.add(g);
+                }
 
                 pendingTitle = "";
                 pendingLogo = "";
                 pendingGroup = "";
             }
         }
-        return channels;
+
+        List<CatalogGroup> result = new ArrayList<>();
+        result.addAll(priorityList);
+        result.addAll(normalList);
+        if (maxItems > 0 && result.size() > maxItems) {
+            return new ArrayList<>(result.subList(0, maxItems));
+        }
+        return result;
+    }
+
+    private boolean isPopularChannel(String title, String categoryName) {
+        String lower = title.toLowerCase();
+        String[] keywords;
+        if ("Sports".equalsIgnoreCase(categoryName)) {
+            keywords = POPULAR_SPORT_KEYWORDS;
+        } else if ("Documentary".equalsIgnoreCase(categoryName)) {
+            keywords = POPULAR_DOC_KEYWORDS;
+        } else {
+            keywords = POPULAR_MOVIE_KEYWORDS;
+        }
+        for (String kw : keywords) {
+            if (lower.contains(kw)) return true;
+        }
+        return false;
     }
 
     private String extractExtInfTitle(String line) {
@@ -784,17 +949,37 @@ public class MainActivity extends AppCompatActivity {
         return Integer.MAX_VALUE;
     }
 
+    private List<CatalogGroup> getActiveSourceList() {
+        return activeSection == SECTION_LIVE ? liveGroups : movieGroups;
+    }
+
+    private String getActiveSelectedCategory() {
+        return activeSection == SECTION_LIVE ? selectedLiveCategory : selectedMovieCategory;
+    }
+
+    private void setActiveSelectedCategory(String cat) {
+        if (activeSection == SECTION_LIVE) {
+            selectedLiveCategory = cat;
+        } else {
+            selectedMovieCategory = cat;
+        }
+    }
+
     private void buildCategoryBar() {
+        if (categoryBar == null) return;
         categoryBar.removeAllViews();
+
+        List<CatalogGroup> source = getActiveSourceList();
         Set<String> categories = new LinkedHashSet<>();
         categories.add("All");
-        for (CatalogGroup g : allGroups) {
+        for (CatalogGroup g : source) {
             if (!g.category.isEmpty()) categories.add(g.category);
         }
 
-        if (!categories.contains(selectedCategory)) {
-            selectedCategory = "All";
+        if (!categories.contains(getActiveSelectedCategory())) {
+            setActiveSelectedCategory("All");
         }
+        String currentCat = getActiveSelectedCategory();
 
         for (final String cat : categories) {
             Button btn = new Button(this);
@@ -803,7 +988,7 @@ public class MainActivity extends AppCompatActivity {
             btn.setAllCaps(false);
             btn.setTextColor(Color.WHITE);
             btn.setPadding(dp(14), dp(6), dp(14), dp(6));
-            btn.setBackground(createButtonSelector(cat.equals(selectedCategory)));
+            btn.setBackground(createButtonSelector(cat.equals(currentCat)));
 
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -811,7 +996,7 @@ public class MainActivity extends AppCompatActivity {
             btn.setLayoutParams(lp);
 
             btn.setOnClickListener(v -> {
-                selectedCategory = cat;
+                setActiveSelectedCategory(cat);
                 buildCategoryBar();
                 applyFilters();
             });
@@ -821,9 +1006,12 @@ public class MainActivity extends AppCompatActivity {
 
     private void applyFilters() {
         filteredGroups.clear();
-        for (CatalogGroup g : allGroups) {
-            boolean matchesCategory = "All".equals(selectedCategory)
-                    || selectedCategory.equalsIgnoreCase(g.category);
+        List<CatalogGroup> source = getActiveSourceList();
+        String currentCat = getActiveSelectedCategory();
+
+        for (CatalogGroup g : source) {
+            boolean matchesCategory = "All".equals(currentCat)
+                    || currentCat.equalsIgnoreCase(g.category);
 
             boolean matchesSearch = searchQuery.isEmpty()
                     || g.displayTitle.toLowerCase().contains(searchQuery)
@@ -843,20 +1031,47 @@ public class MainActivity extends AppCompatActivity {
             if (matchesCategory && matchesSearch) filteredGroups.add(g);
         }
         adapter.notifyDataSetChanged();
+        updateLoadingUi();
+    }
 
-        if (filteredGroups.isEmpty() && !allGroups.isEmpty()) {
+    private void updateLoadingUi() {
+        if (progressBar == null || statusText == null) return;
+        boolean loadingNow = (activeSection == SECTION_LIVE) ? isLoadingLive : isLoadingMovies;
+
+        if (loadingNow && filteredGroups.isEmpty()) {
+            progressBar.setVisibility(View.VISIBLE);
             statusText.setVisibility(View.VISIBLE);
-            statusText.setText("ရှာဖွေထားသော ဇာတ်ကား သို့မဟုတ် လိုင်း မတွေ့ပါ");
-        } else if (!allGroups.isEmpty()) {
-            statusText.setVisibility(View.GONE);
+            statusText.setText(activeSection == SECTION_LIVE
+                    ? "Live TV လိုင်းများ ရယူနေပါသည်..."
+                    : "ဇာတ်ကားစာရင်း ရယူနေပါသည်...");
+        } else {
+            progressBar.setVisibility(View.GONE);
+            if (filteredGroups.isEmpty()) {
+                statusText.setVisibility(View.VISIBLE);
+                statusText.setText(searchQuery.isEmpty()
+                        ? (activeSection == SECTION_LIVE ? "Live TV လိုင်း မတွေ့ပါ" : "ဇာတ်ကားစာရင်း မတွေ့ပါ")
+                        : "ရှာဖွေထားသော ရလဒ် မတွေ့ပါ");
+            } else {
+                statusText.setVisibility(View.GONE);
+            }
         }
     }
 
+    // ==================== MULTI-LINK & PLAYBACK ====================
+
     private void onGroupClicked(CatalogGroup group) {
+        // Live TV channels are FREE for ALL accounts (Free + Premium)
+        if (group.isLive && !group.episodes.isEmpty()) {
+            MediaItem ch = group.episodes.get(0);
+            chooseServerAndPlay(ch.videoUrl, ch.title);
+            return;
+        }
+
+        // Movies & Series require Premium
         if (!isPremium) {
             String desc = !group.description.isEmpty() ? (group.description + "\n\n") : "";
-            String info = desc + "★ Premium Account ဖြစ်မှသာ ကြည့်ရှုနိုင်ပါမည်။\n"
-                    + "Premium ဝယ်ယူရန် Admin ထံ ဆက်သွယ်ပါ။";
+            String info = desc + "★ ဇာတ်ကားနှင့် Series များကို Premium Account ဖြစ်မှသာ ကြည့်ရှုနိုင်ပါမည်။\n"
+                    + "(Live TV လိုင်းများကို Free Account ဖြင့် အခမဲ့ ကြည့်ရှုနိုင်ပါသည်။)";
             new AlertDialog.Builder(this)
                     .setIcon(R.drawable.ic_launcher)
                     .setTitle(group.displayTitle)
@@ -866,12 +1081,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        if (group.isLive && !group.episodes.isEmpty()) {
-            MediaItem ch = group.episodes.get(0);
-            choosePlayerAndPlay(ch.videoUrl, ch.title);
-            return;
-        }
-
+        // Premium: Series or Movie
         if (group.isSeries || group.episodes.size() > 1) {
             String[] labels = new String[group.episodes.size()];
             for (int i = 0; i < group.episodes.size(); i++) {
@@ -883,7 +1093,7 @@ public class MainActivity extends AppCompatActivity {
                     .setTitle(group.displayTitle)
                     .setItems(labels, (dialog, which) -> {
                         MediaItem chosen = group.episodes.get(which);
-                        choosePlayerAndPlay(chosen.videoUrl, chosen.title + " (" + chosen.episode + ")");
+                        chooseServerAndPlay(chosen.videoUrl, chosen.title + " (" + chosen.episode + ")");
                     })
                     .setNegativeButton("ပိတ်မည်", null)
                     .show();
@@ -893,13 +1103,67 @@ public class MainActivity extends AppCompatActivity {
                 new AlertDialog.Builder(this)
                         .setTitle(movie.title)
                         .setMessage(movie.description)
-                        .setPositiveButton("ကြည့်မည်", (d, w) -> choosePlayerAndPlay(movie.videoUrl, movie.title))
+                        .setPositiveButton("ကြည့်မည်", (d, w) -> chooseServerAndPlay(movie.videoUrl, movie.title))
                         .setNegativeButton("ပိတ်မည်", null)
                         .show();
             } else {
-                choosePlayerAndPlay(movie.videoUrl, movie.title);
+                chooseServerAndPlay(movie.videoUrl, movie.title);
             }
         }
+    }
+
+    // Google Sheet video_url ထဲမှာ | သို့မဟုတ် Line break ခံထည့်ထားသော Link 2-3 ခုကို ခွဲထုတ်ပေးခြင်း
+    private List<String[]> parseVideoLinks(String rawUrl) {
+        List<String[]> links = new ArrayList<>();
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return links;
+
+        String[] parts = rawUrl.split("[|\\r\\n]+");
+        int idx = 1;
+        for (String p : parts) {
+            String s = p.trim();
+            if (s.isEmpty()) continue;
+
+            String label = "Server " + idx;
+            String url = s;
+
+            int httpPos = s.toLowerCase().indexOf("http");
+            int sepPos = s.indexOf("::");
+            if (sepPos > 0 && httpPos > sepPos) {
+                label = s.substring(0, sepPos).trim();
+                url = s.substring(sepPos + 2).trim();
+            }
+            if (!url.isEmpty()) {
+                links.add(new String[]{label, url});
+                idx++;
+            }
+        }
+        return links;
+    }
+
+    private void chooseServerAndPlay(String rawUrl, String title) {
+        List<String[]> links = parseVideoLinks(rawUrl);
+        if (links.isEmpty()) {
+            Toast.makeText(this, "ဗီဒီယိုလင့်ခ် မရှိပါ", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (links.size() == 1) {
+            choosePlayerAndPlay(links.get(0)[1], title);
+            return;
+        }
+
+        String[] labels = new String[links.size()];
+        for (int i = 0; i < links.size(); i++) {
+            labels[i] = links.get(i)[0];
+        }
+        new AlertDialog.Builder(this)
+                .setIcon(R.drawable.ic_launcher)
+                .setTitle("Server ရွေးချယ်ပါ")
+                .setItems(labels, (dialog, which) -> {
+                    String[] chosen = links.get(which);
+                    choosePlayerAndPlay(chosen[1], title);
+                })
+                .setNegativeButton("မလုပ်တော့ပါ", null)
+                .show();
     }
 
     private void choosePlayerAndPlay(String url, String title) {
@@ -947,6 +1211,8 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "VLC Player မရှိသေးပါ", Toast.LENGTH_LONG).show();
         }
     }
+
+    // ==================== ADAPTER & HELPERS ====================
 
     private class CatalogAdapter extends BaseAdapter {
         @Override
@@ -1010,8 +1276,8 @@ public class MainActivity extends AppCompatActivity {
 
             String meta = g.category;
             if (g.isLive) {
-                meta = "● LIVE" + (meta.isEmpty() ? "" : " • " + meta);
-                metaView.setTextColor(Color.parseColor("#FF5252"));
+                meta = "● LIVE FREE" + (meta.isEmpty() ? "" : " • " + meta);
+                metaView.setTextColor(Color.parseColor("#4ADE80"));
                 posterView.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 posterView.setPadding(dp(16), dp(16), dp(16), dp(16));
             } else {
@@ -1177,6 +1443,26 @@ public class MainActivity extends AppCompatActivity {
         StateListDrawable states = new StateListDrawable();
         states.addState(new int[]{android.R.attr.state_focused}, focused);
         states.addState(new int[]{android.R.attr.state_selected}, focused);
+        states.addState(new int[]{android.R.attr.state_pressed}, focused);
+        states.addState(new int[]{}, normal);
+        return states;
+    }
+
+    private StateListDrawable createTabSelector(boolean active) {
+        GradientDrawable focused = new GradientDrawable();
+        focused.setColor(Color.parseColor("#E50914"));
+        focused.setCornerRadius(dp(10));
+        focused.setStroke(dp(2), Color.WHITE);
+
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(Color.parseColor(active ? "#E50914" : "#1F2636"));
+        normal.setCornerRadius(dp(10));
+        if (!active) {
+            normal.setStroke(dp(1), Color.parseColor("#323B4F"));
+        }
+
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
         states.addState(new int[]{android.R.attr.state_pressed}, focused);
         states.addState(new int[]{}, normal);
         return states;
