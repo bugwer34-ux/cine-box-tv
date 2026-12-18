@@ -26,7 +26,6 @@ import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.GridView;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -44,11 +43,15 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -69,7 +72,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String[][] DEFAULT_LIVE_PLAYLISTS = new String[][]{
             {"Myanmar TV", "https://iptv-org.github.io/iptv/countries/mm.m3u", "0"},
             {"Movies Live", "https://iptv-org.github.io/iptv/categories/movies.m3u", "45"},
-            {"Sports", "https://iptv-org.github.io/iptv/categories/sports.m3u", "45"},
+            {"Sports", "https://iptv-org.github.io/iptv/categories/sports.m3u", "60"},
             {"Documentary", "https://iptv-org.github.io/iptv/categories/documentary.m3u", "45"}
     };
 
@@ -78,8 +81,8 @@ public class MainActivity extends AppCompatActivity {
             "hbo", "cinemax", "paramount", "sony", "star", "mgm", "amc", "thriller", "sci-fi", "horror", "asian"
     };
     private static final String[] POPULAR_SPORT_KEYWORDS = {
-            "football", "soccer", "fifa", "sport", "ufc", "boxing", "wwe", "fight",
-            "bein", "espn", "eurosport", "fox", "red bull", "motogp", "racing", "tennis", "golf", "nba", "premier"
+            "bein", "football", "soccer", "fifa", "sport", "ufc", "boxing", "wwe", "fight",
+            "espn", "eurosport", "fox", "sky", "dazn", "red bull", "motogp", "racing", "tennis", "nba", "premier"
     };
     private static final String[] POPULAR_DOC_KEYWORDS = {
             "national geographic", "nat geo", "discovery", "history", "nature", "wild",
@@ -93,6 +96,7 @@ public class MainActivity extends AppCompatActivity {
     private static final Pattern NUMBER_PATTERN = Pattern.compile("(\\d+)");
     private static final Pattern TVG_LOGO_PATTERN = Pattern.compile("tvg-logo=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
     private static final Pattern GROUP_TITLE_PATTERN = Pattern.compile("group-title=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+    private static final Pattern RESOLUTION_PATTERN = Pattern.compile("\\(?\\b(240|360|480|540|576|720|1080)p\\b\\)?", Pattern.CASE_INSENSITIVE);
 
     private final ExecutorService executor = Executors.newFixedThreadPool(4);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -109,6 +113,7 @@ public class MainActivity extends AppCompatActivity {
     private String searchQuery = "";
     private boolean isLoadingMovies = false;
     private boolean isLoadingLive = false;
+    private boolean sidebarVisible = true;
 
     // Auth state
     private String currentEmail = "";
@@ -117,9 +122,11 @@ public class MainActivity extends AppCompatActivity {
     private String deviceId = "";
 
     // Catalog UI
+    private ScrollView sidebarScroll;
     private Button moviesTabBtn;
     private Button liveTabBtn;
-    private LinearLayout categoryBar;
+    private LinearLayout movieSubCatContainer;
+    private LinearLayout liveSubCatContainer;
     private GridView gridView;
     private ProgressBar progressBar;
     private TextView statusText;
@@ -147,6 +154,17 @@ public class MainActivity extends AppCompatActivity {
         List<MediaItem> episodes = new ArrayList<>();
     }
 
+    static class LiveChannelBuilder {
+        String baseName;
+        String category;
+        String poster = "";
+        String description = "";
+        boolean isPopular = false;
+        boolean hasLowRes = false;
+        // label -> url
+        List<String[]> variants = new ArrayList<>();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -172,6 +190,17 @@ public class MainActivity extends AppCompatActivity {
             setupCatalogUi();
             verifySessionAndLoadCatalog();
         }
+    }
+
+    @Override
+    public void onBackPressed() {
+        new AlertDialog.Builder(this)
+                .setIcon(R.drawable.ic_launcher)
+                .setTitle("Cine Box မှ ထွက်မည်လား?")
+                .setMessage("App ကို ပိတ်ပြီး အပြင်ထွက်ရန် သေချာပါသလား?")
+                .setPositiveButton("Exit", (dialog, which) -> finish())
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private String getOrCreateDeviceId(SharedPreferences prefs) {
@@ -436,7 +465,7 @@ public class MainActivity extends AppCompatActivity {
     private void saveSession(String email, boolean prem, String exp) {
         currentEmail = email;
         isPremium = prem;
-        expireDate = exp == null ? "" : exp;
+        expireDate = exp == null ? "" : exp.trim();
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .putString("email", currentEmail)
                 .putBoolean("is_premium", isPremium)
@@ -455,102 +484,210 @@ public class MainActivity extends AppCompatActivity {
                 .apply();
     }
 
-    // ==================== CATALOG UI ====================
+    // ==================== PREMIUM REMAINING DAYS ====================
+
+    private Integer calculateRemainingDays(String rawDate) {
+        if (rawDate == null || rawDate.trim().isEmpty()) return null;
+        String clean = rawDate.trim();
+        // Strip ISO time part (e.g. 2027-01-17T00:00:00.000Z)
+        int tIdx = clean.indexOf('T');
+        if (tIdx > 0) clean = clean.substring(0, tIdx).trim();
+        int spIdx = clean.indexOf(' ');
+        if (spIdx > 0 && clean.length() > 10) clean = clean.substring(0, spIdx).trim();
+
+        String[] patterns = {
+                "yyyy-MM-dd",
+                "yyyy/MM/dd",
+                "dd-MM-yyyy",
+                "dd/MM/yyyy",
+                "MM/dd/yyyy",
+                "M/d/yyyy"
+        };
+
+        Date parsed = null;
+        for (String p : patterns) {
+            try {
+                SimpleDateFormat sdf = new SimpleDateFormat(p, Locale.US);
+                sdf.setLenient(false);
+                parsed = sdf.parse(clean);
+                if (parsed != null) break;
+            } catch (Exception ignored) {
+            }
+        }
+        if (parsed == null) return null;
+
+        Calendar expCal = Calendar.getInstance();
+        expCal.setTime(parsed);
+        expCal.set(Calendar.HOUR_OF_DAY, 0);
+        expCal.set(Calendar.MINUTE, 0);
+        expCal.set(Calendar.SECOND, 0);
+        expCal.set(Calendar.MILLISECOND, 0);
+
+        Calendar todayCal = Calendar.getInstance();
+        todayCal.set(Calendar.HOUR_OF_DAY, 0);
+        todayCal.set(Calendar.MINUTE, 0);
+        todayCal.set(Calendar.SECOND, 0);
+        todayCal.set(Calendar.MILLISECOND, 0);
+
+        long diffMs = expCal.getTimeInMillis() - todayCal.getTimeInMillis();
+        return (int) Math.round(diffMs / (24.0 * 60.0 * 60.0 * 1000.0));
+    }
+
+    private void updateAccountBadge() {
+        if (accountBadge == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        if (isPremium) {
+            Integer daysLeft = calculateRemainingDays(expireDate);
+            if (daysLeft != null) {
+                if (daysLeft > 0) {
+                    accountBadge.setText("★ PREMIUM • " + daysLeft + " ရက်");
+                } else if (daysLeft == 0) {
+                    accountBadge.setText("★ PREMIUM • ယနေ့ကုန်");
+                } else {
+                    accountBadge.setText("★ PREMIUM (ကုန်ဆုံး)");
+                }
+            } else {
+                accountBadge.setText("★ PREMIUM");
+            }
+            accountBadge.setTextColor(Color.BLACK);
+            bg.setColor(Color.parseColor("#F5C518"));
+        } else {
+            accountBadge.setText("FREE");
+            accountBadge.setTextColor(Color.WHITE);
+            bg.setColor(Color.parseColor("#394256"));
+        }
+        accountBadge.setBackground(bg);
+    }
+
+    private void showAccountDialog() {
+        String statusStr;
+        if (isPremium) {
+            Integer daysLeft = calculateRemainingDays(expireDate);
+            String daysLine = "";
+            if (daysLeft != null) {
+                if (daysLeft > 0) {
+                    daysLine = "\nကျန်ရှိရက်: " + daysLeft + " ရက်";
+                } else if (daysLeft == 0) {
+                    daysLine = "\nကျန်ရှိရက်: ယနေ့ နောက်ဆုံးရက်";
+                } else {
+                    daysLine = "\nကျန်ရှိရက်: သက်တမ်းကုန်ဆုံးပြီး";
+                }
+            }
+            String expLine = !expireDate.isEmpty() ? ("\nသက်တမ်းကုန်ရက်: " + expireDate) : "";
+            statusStr = "Premium Account" + daysLine + expLine;
+        } else {
+            statusStr = "Free (ရိုးရိုး) Account\n(Live TV လိုင်းများ အခမဲ့ ကြည့်ရှုနိုင်သည်)";
+        }
+
+        new AlertDialog.Builder(this)
+                .setIcon(R.drawable.ic_launcher)
+                .setTitle("အကောင့် အချက်အလက်")
+                .setMessage("Email: " + currentEmail + "\nအဆင့်အတန်း: " + statusStr)
+                .setPositiveButton("Logout ထွက်မည်", (d, w) -> performLogout())
+                .setNegativeButton("ပိတ်မည်", null)
+                .show();
+    }
+
+    // ==================== LEFT SIDEBAR + CATALOG UI ====================
 
     private void setupCatalogUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0F1117"));
-        root.setPadding(dp(16), dp(14), dp(16), dp(10));
 
-        // Top Header
+        // Top Header Bar
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, 0, 0, dp(10));
+        header.setBackgroundColor(Color.parseColor("#141824"));
+        header.setPadding(dp(10), dp(10), dp(12), dp(10));
+
+        Button menuToggleBtn = new Button(this);
+        menuToggleBtn.setText("☰");
+        menuToggleBtn.setTextColor(Color.WHITE);
+        menuToggleBtn.setTextSize(16f);
+        menuToggleBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
+        menuToggleBtn.setBackground(createButtonSelector(false));
+        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(40), dp(36));
+        menuLp.rightMargin = dp(8);
+        menuToggleBtn.setOnClickListener(v -> toggleSidebar());
+        header.addView(menuToggleBtn, menuLp);
 
         ImageView logoImg = new ImageView(this);
         logoImg.setImageResource(R.drawable.ic_launcher);
-        LinearLayout.LayoutParams logoImgLp = new LinearLayout.LayoutParams(dp(32), dp(32));
-        logoImgLp.rightMargin = dp(8);
+        LinearLayout.LayoutParams logoImgLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        logoImgLp.rightMargin = dp(6);
         header.addView(logoImg, logoImgLp);
 
         TextView logo = new TextView(this);
         logo.setText("CINE BOX");
         logo.setTextColor(Color.parseColor("#E50914"));
-        logo.setTextSize(20f);
+        logo.setTextSize(18f);
         logo.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(logo, logoLp);
 
         accountBadge = new TextView(this);
-        accountBadge.setTextSize(12f);
+        accountBadge.setTextSize(11f);
         accountBadge.setTypeface(Typeface.DEFAULT_BOLD);
-        accountBadge.setPadding(dp(10), dp(6), dp(10), dp(6));
+        accountBadge.setPadding(dp(9), dp(5), dp(9), dp(5));
         accountBadge.setFocusable(true);
         accountBadge.setClickable(true);
         LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        badgeLp.rightMargin = dp(8);
+        badgeLp.rightMargin = dp(6);
         accountBadge.setOnClickListener(v -> showAccountDialog());
         header.addView(accountBadge, badgeLp);
         updateAccountBadge();
 
         Button refreshBtn = new Button(this);
-        refreshBtn.setText("Refresh");
+        refreshBtn.setText("↻");
         refreshBtn.setTextColor(Color.WHITE);
-        refreshBtn.setTextSize(12f);
-        refreshBtn.setAllCaps(false);
-        refreshBtn.setPadding(dp(12), dp(4), dp(12), dp(4));
+        refreshBtn.setTextSize(16f);
+        refreshBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
         refreshBtn.setBackground(createButtonSelector(false));
+        LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(dp(38), dp(36));
         refreshBtn.setOnClickListener(v -> verifySessionAndLoadCatalog());
-        header.addView(refreshBtn);
+        header.addView(refreshBtn, refLp);
 
         root.addView(header);
 
-        // Main Section Switcher: Movies & Series | Live TV (Free)
-        LinearLayout sectionBar = new LinearLayout(this);
-        sectionBar.setOrientation(LinearLayout.HORIZONTAL);
-        sectionBar.setPadding(0, 0, 0, dp(10));
+        // Main Split Area: Left Sidebar + Right Content Grid
+        LinearLayout mainRow = new LinearLayout(this);
+        mainRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mainRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
 
-        moviesTabBtn = new Button(this);
-        moviesTabBtn.setText("Movies & Series");
-        moviesTabBtn.setTextColor(Color.WHITE);
-        moviesTabBtn.setTextSize(14f);
-        moviesTabBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        moviesTabBtn.setAllCaps(false);
-        LinearLayout.LayoutParams mTabLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        mTabLp.rightMargin = dp(8);
-        moviesTabBtn.setOnClickListener(v -> switchSection(SECTION_MOVIES));
-        sectionBar.addView(moviesTabBtn, mTabLp);
+        // --- LEFT SIDEBAR ---
+        int screenWidthDp = Math.round(
+                getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density);
+        int sidebarWidthDp = screenWidthDp >= 600 ? 210 : 138;
 
-        liveTabBtn = new Button(this);
-        liveTabBtn.setText("Live TV (Free)");
-        liveTabBtn.setTextColor(Color.WHITE);
-        liveTabBtn.setTextSize(14f);
-        liveTabBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        liveTabBtn.setAllCaps(false);
-        LinearLayout.LayoutParams lTabLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        liveTabBtn.setOnClickListener(v -> switchSection(SECTION_LIVE));
-        sectionBar.addView(liveTabBtn, lTabLp);
+        sidebarScroll = new ScrollView(this);
+        sidebarScroll.setBackgroundColor(Color.parseColor("#141824"));
+        sidebarScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout.LayoutParams sideLp = new LinearLayout.LayoutParams(
+                dp(sidebarWidthDp), ViewGroup.LayoutParams.MATCH_PARENT);
 
-        root.addView(sectionBar);
+        LinearLayout sidebar = new LinearLayout(this);
+        sidebar.setOrientation(LinearLayout.VERTICAL);
+        sidebar.setPadding(dp(8), dp(10), dp(8), dp(16));
 
-        // Search Bar
+        // Search Bar inside Left Sidebar
         searchInput = new EditText(this);
-        searchInput.setHint("ဇာတ်ကား သို့မဟုတ် Series ရှာရန်...");
+        searchInput.setHint("ရှာရန်...");
         searchInput.setHintTextColor(Color.parseColor("#8A94A6"));
         searchInput.setTextColor(Color.WHITE);
-        searchInput.setTextSize(14f);
+        searchInput.setTextSize(13f);
         searchInput.setSingleLine(true);
-        searchInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        searchInput.setPadding(dp(10), dp(8), dp(10), dp(8));
         searchInput.setBackground(createInputBg());
-
         LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        searchLp.bottomMargin = dp(10);
-        root.addView(searchInput, searchLp);
+        searchLp.bottomMargin = dp(12);
+        sidebar.addView(searchInput, searchLp);
 
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override
@@ -564,41 +701,85 @@ public class MainActivity extends AppCompatActivity {
             public void afterTextChanged(Editable s) {}
         });
 
-        // Category Filter Bar
-        HorizontalScrollView catScroll = new HorizontalScrollView(this);
-        catScroll.setHorizontalScrollBarEnabled(false);
-        categoryBar = new LinearLayout(this);
-        categoryBar.setOrientation(LinearLayout.HORIZONTAL);
-        categoryBar.setPadding(0, dp(2), 0, dp(10));
-        catScroll.addView(categoryBar);
-        root.addView(catScroll);
+        // Movies & Series Accordion Button
+        moviesTabBtn = new Button(this);
+        moviesTabBtn.setTextColor(Color.WHITE);
+        moviesTabBtn.setTextSize(13f);
+        moviesTabBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        moviesTabBtn.setAllCaps(false);
+        moviesTabBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        moviesTabBtn.setPadding(dp(10), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams mBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mBtnLp.bottomMargin = dp(6);
+        moviesTabBtn.setOnClickListener(v -> switchSection(SECTION_MOVIES));
+        sidebar.addView(moviesTabBtn, mBtnLp);
 
-        // Loading & Status
+        // Sub-categories directly under Movies & Series
+        movieSubCatContainer = new LinearLayout(this);
+        movieSubCatContainer.setOrientation(LinearLayout.VERTICAL);
+        movieSubCatContainer.setPadding(dp(8), 0, 0, dp(10));
+        sidebar.addView(movieSubCatContainer);
+
+        // Live TV (Free) Accordion Button
+        liveTabBtn = new Button(this);
+        liveTabBtn.setTextColor(Color.WHITE);
+        liveTabBtn.setTextSize(13f);
+        liveTabBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        liveTabBtn.setAllCaps(false);
+        liveTabBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        liveTabBtn.setPadding(dp(10), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams lBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lBtnLp.bottomMargin = dp(6);
+        liveTabBtn.setOnClickListener(v -> switchSection(SECTION_LIVE));
+        sidebar.addView(liveTabBtn, lBtnLp);
+
+        // Sub-categories directly under Live TV (Myanmar TV, Movies Live, Sports, Documentary...)
+        liveSubCatContainer = new LinearLayout(this);
+        liveSubCatContainer.setOrientation(LinearLayout.VERTICAL);
+        liveSubCatContainer.setPadding(dp(8), 0, 0, dp(10));
+        sidebar.addView(liveSubCatContainer);
+
+        sidebarScroll.addView(sidebar);
+        mainRow.addView(sidebarScroll, sideLp);
+
+        // Thin vertical divider
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.parseColor("#252D3F"));
+        mainRow.addView(divider, new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // --- RIGHT MAIN CONTENT ---
+        LinearLayout rightPane = new LinearLayout(this);
+        rightPane.setOrientation(LinearLayout.VERTICAL);
+        rightPane.setPadding(dp(10), dp(10), dp(10), dp(8));
+        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+
         progressBar = new ProgressBar(this);
         LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pbLp.gravity = Gravity.CENTER_HORIZONTAL;
         pbLp.topMargin = dp(20);
-        root.addView(progressBar, pbLp);
+        rightPane.addView(progressBar, pbLp);
 
         statusText = new TextView(this);
         statusText.setTextColor(Color.parseColor("#B0B8C4"));
-        statusText.setTextSize(15f);
+        statusText.setTextSize(14f);
         statusText.setGravity(Gravity.CENTER);
-        statusText.setPadding(dp(16), dp(12), dp(16), dp(12));
+        statusText.setPadding(dp(12), dp(10), dp(12), dp(10));
         statusText.setText("ဇာတ်ကားစာရင်း ရယူနေပါသည်...");
-        root.addView(statusText);
+        rightPane.addView(statusText);
 
-        // Grid
         gridView = new GridView(this);
         gridView.setNumColumns(GridView.AUTO_FIT);
-        gridView.setColumnWidth(dp(150));
-        gridView.setHorizontalSpacing(dp(12));
-        gridView.setVerticalSpacing(dp(14));
+        gridView.setColumnWidth(dp(125));
+        gridView.setHorizontalSpacing(dp(10));
+        gridView.setVerticalSpacing(dp(12));
         gridView.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         gridView.setSelector(createCardFocusDrawable());
         gridView.setDrawSelectorOnTop(true);
-        gridView.setPadding(dp(4), dp(4), dp(4), dp(16));
+        gridView.setPadding(dp(2), dp(2), dp(2), dp(14));
         gridView.setClipToPadding(false);
 
         adapter = new CatalogAdapter();
@@ -611,59 +792,99 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(gridView, gridLp);
+        rightPane.addView(gridView, gridLp);
+
+        mainRow.addView(rightPane, rightLp);
+        root.addView(mainRow, mainRowLp);
 
         setContentView(root);
-        updateSectionTabsUi();
+        updateSidebarSectionsUi();
+    }
+
+    private void toggleSidebar() {
+        sidebarVisible = !sidebarVisible;
+        if (sidebarScroll != null) {
+            sidebarScroll.setVisibility(sidebarVisible ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void switchSection(int newSection) {
-        if (activeSection == newSection) return;
         activeSection = newSection;
-        updateSectionTabsUi();
-        buildCategoryBar();
+        updateSidebarSectionsUi();
+        rebuildSidebarCategories();
         applyFilters();
     }
 
-    private void updateSectionTabsUi() {
+    private void updateSidebarSectionsUi() {
         if (moviesTabBtn == null || liveTabBtn == null) return;
-        moviesTabBtn.setBackground(createTabSelector(activeSection == SECTION_MOVIES));
-        liveTabBtn.setBackground(createTabSelector(activeSection == SECTION_LIVE));
+        boolean isMovies = (activeSection == SECTION_MOVIES);
+
+        moviesTabBtn.setText(isMovies ? "▾ Movies & Series" : "▸ Movies & Series");
+        moviesTabBtn.setBackground(createTabSelector(isMovies));
+        movieSubCatContainer.setVisibility(isMovies ? View.VISIBLE : View.GONE);
+
+        liveTabBtn.setText(!isMovies ? "▾ Live TV (Free)" : "▸ Live TV (Free)");
+        liveTabBtn.setBackground(createTabSelector(!isMovies));
+        liveSubCatContainer.setVisibility(!isMovies ? View.VISIBLE : View.GONE);
+
         if (searchInput != null) {
-            searchInput.setHint(activeSection == SECTION_LIVE
-                    ? "Live TV လိုင်းနာမည် ရှာရန်..."
-                    : "ဇာတ်ကား သို့မဟုတ် Series ရှာရန်...");
+            searchInput.setHint(isMovies ? "ဇာတ်ကား ရှာရန်..." : "TV လိုင်း ရှာရန်...");
         }
     }
 
-    private void updateAccountBadge() {
-        if (accountBadge == null) return;
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(14));
-        if (isPremium) {
-            accountBadge.setText("★ PREMIUM");
-            accountBadge.setTextColor(Color.BLACK);
-            bg.setColor(Color.parseColor("#F5C518"));
-        } else {
-            accountBadge.setText("FREE");
-            accountBadge.setTextColor(Color.WHITE);
-            bg.setColor(Color.parseColor("#394256"));
-        }
-        accountBadge.setBackground(bg);
+    private void rebuildSidebarCategories() {
+        populateSubCategoryList(movieSubCatContainer, movieGroups, SECTION_MOVIES, selectedMovieCategory);
+        populateSubCategoryList(liveSubCatContainer, liveGroups, SECTION_LIVE, selectedLiveCategory);
     }
 
-    private void showAccountDialog() {
-        String statusStr = isPremium
-                ? ("Premium Account (သက်တမ်းကုန်ရက်: " + expireDate + ")")
-                : "Free (ရိုးရိုး) Account — Live TV အခမဲ့ ကြည့်ရှုနိုင်သည်";
+    private void populateSubCategoryList(LinearLayout container, List<CatalogGroup> source,
+                                         final int section, String selectedCat) {
+        if (container == null) return;
+        container.removeAllViews();
 
-        new AlertDialog.Builder(this)
-                .setIcon(R.drawable.ic_launcher)
-                .setTitle("အကောင့် အချက်အလက်")
-                .setMessage("Email: " + currentEmail + "\nအဆင့်အတန်း: " + statusStr)
-                .setPositiveButton("Logout ထွက်မည်", (d, w) -> performLogout())
-                .setNegativeButton("ပိတ်မည်", null)
-                .show();
+        Set<String> categories = new LinkedHashSet<>();
+        categories.add("All");
+        for (CatalogGroup g : source) {
+            if (!g.category.isEmpty()) categories.add(g.category);
+        }
+
+        if (!categories.contains(selectedCat)) {
+            selectedCat = "All";
+            if (section == SECTION_LIVE) selectedLiveCategory = "All";
+            else selectedMovieCategory = "All";
+        }
+
+        for (final String cat : categories) {
+            boolean isSelected = (activeSection == section) && cat.equals(selectedCat);
+            Button btn = new Button(this);
+            btn.setText(cat);
+            btn.setTextSize(12f);
+            btn.setAllCaps(false);
+            btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            btn.setSingleLine(true);
+            btn.setEllipsize(TextUtils.TruncateAt.END);
+            btn.setTextColor(isSelected ? Color.WHITE : Color.parseColor("#B8C1D1"));
+            btn.setPadding(dp(10), dp(6), dp(8), dp(6));
+            btn.setBackground(createSubCatSelector(isSelected));
+
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+            lp.bottomMargin = dp(4);
+            btn.setLayoutParams(lp);
+
+            btn.setOnClickListener(v -> {
+                activeSection = section;
+                if (section == SECTION_LIVE) {
+                    selectedLiveCategory = cat;
+                } else {
+                    selectedMovieCategory = cat;
+                }
+                updateSidebarSectionsUi();
+                rebuildSidebarCategories();
+                applyFilters();
+            });
+            container.addView(btn);
+        }
     }
 
     // ==================== DATA LOADING ====================
@@ -761,17 +982,15 @@ public class MainActivity extends AppCompatActivity {
                 liveGroups.clear();
                 liveGroups.addAll(sheetLiveItems);
                 isLoadingMovies = false;
-                buildCategoryBar();
+                rebuildSidebarCategories();
                 applyFilters();
                 if (finalMovieError != null && activeSection == SECTION_MOVIES) {
                     statusText.setVisibility(View.VISIBLE);
                     statusText.setText("ချိတ်ဆက်မရပါ: " + finalMovieError);
-                } else if (activeSection == SECTION_MOVIES) {
-                    gridView.requestFocus();
                 }
             });
 
-            // Load M3U Live TV Playlists in background (Custom Sheet M3Us + Default Categories)
+            // Load M3U Live TV Playlists in background
             List<String[]> allM3u = new ArrayList<>();
             allM3u.addAll(customM3uSources);
             for (String[] def : DEFAULT_LIVE_PLAYLISTS) {
@@ -794,8 +1013,8 @@ public class MainActivity extends AppCompatActivity {
                 liveGroups.clear();
                 liveGroups.addAll(fetchedLive);
                 isLoadingLive = false;
+                rebuildSidebarCategories();
                 if (activeSection == SECTION_LIVE) {
-                    buildCategoryBar();
                     applyFilters();
                 } else {
                     updateLoadingUi();
@@ -817,14 +1036,17 @@ public class MainActivity extends AppCompatActivity {
     private boolean isSingleLiveRow(MediaItem item) {
         if ("live".equalsIgnoreCase(item.series.trim())) return true;
         String cat = item.category.trim().toLowerCase();
-        if (cat.equals("live tv") || cat.equals("myanmar tv") || cat.equals("live")) return true;
+        if (cat.equals("live tv") || cat.equals("myanmar tv") || cat.equals("live")
+                || cat.equals("sports") || cat.equals("movies live") || cat.equals("documentary")) {
+            return true;
+        }
         String url = item.videoUrl.trim().toLowerCase();
         return url.contains(".m3u8");
     }
 
+    // Group same-name channels with multiple resolutions (360p/480p/540p/720p) into selectable servers
     private List<CatalogGroup> loadM3uPlaylist(String m3uUrl, String categoryName, int maxItems) throws Exception {
-        List<CatalogGroup> priorityList = new ArrayList<>();
-        List<CatalogGroup> normalList = new ArrayList<>();
+        Map<String, LiveChannelBuilder> channelMap = new LinkedHashMap<>();
         Set<String> seenUrls = new LinkedHashSet<>();
 
         String content = new String(downloadBytes(m3uUrl), "UTF-8");
@@ -847,7 +1069,6 @@ public class MainActivity extends AppCompatActivity {
                 // Skip metadata lines
             } else if (line.startsWith("http://") || line.startsWith("https://")) {
                 String lowerTitle = pendingTitle.toLowerCase();
-                // International list တွေမှာ Geo-blocked / Not 24/7 လိုင်းတွေကို ဖယ်ထုတ်မည်
                 if (!isMyanmar && (lowerTitle.contains("geo-blocked") || lowerTitle.contains("not 24/7"))) {
                     pendingTitle = "";
                     pendingLogo = "";
@@ -862,28 +1083,33 @@ public class MainActivity extends AppCompatActivity {
                 }
                 seenUrls.add(line);
 
-                String chName = pendingTitle.isEmpty() ? ("Channel " + (seenUrls.size())) : pendingTitle;
+                String rawName = pendingTitle.isEmpty() ? ("Channel " + seenUrls.size()) : pendingTitle;
+                int resNum = extractResolutionNumber(rawName);
+                String baseName = stripResolutionTag(rawName);
+                if (baseName.isEmpty()) baseName = rawName;
+                String key = baseName.toLowerCase(Locale.US);
 
-                MediaItem item = new MediaItem();
-                item.title = chName;
-                item.category = categoryName;
-                item.poster = pendingLogo;
-                item.videoUrl = line;
-                item.description = pendingGroup.isEmpty() ? categoryName : (categoryName + " • " + pendingGroup);
-
-                CatalogGroup g = new CatalogGroup();
-                g.displayTitle = chName;
-                g.category = categoryName;
-                g.poster = pendingLogo;
-                g.description = item.description;
-                g.isLive = true;
-                g.episodes.add(item);
-
-                if (maxItems > 0 && isPopularChannel(chName, categoryName)) {
-                    priorityList.add(g);
-                } else {
-                    normalList.add(g);
+                LiveChannelBuilder cb = channelMap.get(key);
+                if (cb == null) {
+                    cb = new LiveChannelBuilder();
+                    cb.baseName = baseName;
+                    cb.category = categoryName;
+                    cb.poster = pendingLogo;
+                    cb.description = pendingGroup.isEmpty() ? categoryName : (categoryName + " • " + pendingGroup);
+                    cb.isPopular = isPopularChannel(baseName, categoryName);
+                    channelMap.put(key, cb);
+                } else if (cb.poster.isEmpty() && !pendingLogo.isEmpty()) {
+                    cb.poster = pendingLogo;
                 }
+
+                if (resNum > 0 && resNum <= 576) {
+                    cb.hasLowRes = true;
+                }
+
+                String serverLabel = resNum > 0
+                        ? (resNum + "p" + (resNum <= 540 ? " (WiFi နှေးရင်)" : ""))
+                        : ("Server " + (cb.variants.size() + 1));
+                cb.variants.add(new String[]{serverLabel, line, String.valueOf(resNum > 0 ? resNum : 9999)});
 
                 pendingTitle = "";
                 pendingLogo = "";
@@ -891,13 +1117,72 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
+        List<CatalogGroup> priorityLowRes = new ArrayList<>();
+        List<CatalogGroup> priorityOther = new ArrayList<>();
+        List<CatalogGroup> normalList = new ArrayList<>();
+
+        for (LiveChannelBuilder cb : channelMap.values()) {
+            // Sort variants: 360p, 480p, 540p first for slower WiFi
+            Collections.sort(cb.variants, (a, b) -> Integer.compare(Integer.parseInt(a[2]), Integer.parseInt(b[2])));
+
+            StringBuilder combinedUrl = new StringBuilder();
+            for (int i = 0; i < cb.variants.size(); i++) {
+                if (i > 0) combinedUrl.append(" | ");
+                if (cb.variants.size() > 1) {
+                    combinedUrl.append(cb.variants.get(i)[0]).append("::");
+                }
+                combinedUrl.append(cb.variants.get(i)[1]);
+            }
+
+            MediaItem item = new MediaItem();
+            item.title = cb.baseName;
+            item.category = cb.category;
+            item.poster = cb.poster;
+            item.videoUrl = combinedUrl.toString();
+            item.description = cb.description;
+
+            CatalogGroup g = new CatalogGroup();
+            g.displayTitle = cb.baseName + (cb.hasLowRes && cb.variants.size() == 1 ? " (SD)" : "");
+            g.category = cb.category;
+            g.poster = cb.poster;
+            g.description = cb.description;
+            g.isLive = true;
+            g.episodes.add(item);
+
+            if (cb.isPopular && cb.hasLowRes) {
+                priorityLowRes.add(g);
+            } else if (cb.isPopular || cb.hasLowRes) {
+                priorityOther.add(g);
+            } else {
+                normalList.add(g);
+            }
+        }
+
         List<CatalogGroup> result = new ArrayList<>();
-        result.addAll(priorityList);
+        result.addAll(priorityLowRes);
+        result.addAll(priorityOther);
         result.addAll(normalList);
         if (maxItems > 0 && result.size() > maxItems) {
             return new ArrayList<>(result.subList(0, maxItems));
         }
         return result;
+    }
+
+    private int extractResolutionNumber(String title) {
+        Matcher m = RESOLUTION_PATTERN.matcher(title);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 0;
+    }
+
+    private String stripResolutionTag(String title) {
+        String cleaned = RESOLUTION_PATTERN.matcher(title).replaceAll("");
+        cleaned = cleaned.replaceAll("\\s{2,}", " ").trim();
+        return cleaned;
     }
 
     private boolean isPopularChannel(String title, String categoryName) {
@@ -935,7 +1220,7 @@ public class MainActivity extends AppCompatActivity {
         return m.find() ? m.group(1).trim() : "";
     }
 
-    // ==================== FILTER & NAVIGATION ====================
+    // ==================== FILTER & PLAYBACK ====================
 
     private int extractEpisodeNumber(MediaItem item) {
         String source = !item.episode.isEmpty() ? item.episode : item.title;
@@ -955,53 +1240,6 @@ public class MainActivity extends AppCompatActivity {
 
     private String getActiveSelectedCategory() {
         return activeSection == SECTION_LIVE ? selectedLiveCategory : selectedMovieCategory;
-    }
-
-    private void setActiveSelectedCategory(String cat) {
-        if (activeSection == SECTION_LIVE) {
-            selectedLiveCategory = cat;
-        } else {
-            selectedMovieCategory = cat;
-        }
-    }
-
-    private void buildCategoryBar() {
-        if (categoryBar == null) return;
-        categoryBar.removeAllViews();
-
-        List<CatalogGroup> source = getActiveSourceList();
-        Set<String> categories = new LinkedHashSet<>();
-        categories.add("All");
-        for (CatalogGroup g : source) {
-            if (!g.category.isEmpty()) categories.add(g.category);
-        }
-
-        if (!categories.contains(getActiveSelectedCategory())) {
-            setActiveSelectedCategory("All");
-        }
-        String currentCat = getActiveSelectedCategory();
-
-        for (final String cat : categories) {
-            Button btn = new Button(this);
-            btn.setText(cat);
-            btn.setTextSize(13f);
-            btn.setAllCaps(false);
-            btn.setTextColor(Color.WHITE);
-            btn.setPadding(dp(14), dp(6), dp(14), dp(6));
-            btn.setBackground(createButtonSelector(cat.equals(currentCat)));
-
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = dp(8);
-            btn.setLayoutParams(lp);
-
-            btn.setOnClickListener(v -> {
-                setActiveSelectedCategory(cat);
-                buildCategoryBar();
-                applyFilters();
-            });
-            categoryBar.addView(btn);
-        }
     }
 
     private void applyFilters() {
@@ -1057,10 +1295,8 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    // ==================== MULTI-LINK & PLAYBACK ====================
-
     private void onGroupClicked(CatalogGroup group) {
-        // Live TV channels are FREE for ALL accounts (Free + Premium)
+        // Live TV channels are FREE for ALL accounts
         if (group.isLive && !group.episodes.isEmpty()) {
             MediaItem ch = group.episodes.get(0);
             chooseServerAndPlay(ch.videoUrl, ch.title);
@@ -1081,7 +1317,6 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        // Premium: Series or Movie
         if (group.isSeries || group.episodes.size() > 1) {
             String[] labels = new String[group.episodes.size()];
             for (int i = 0; i < group.episodes.size(); i++) {
@@ -1112,7 +1347,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    // Google Sheet video_url ထဲမှာ | သို့မဟုတ် Line break ခံထည့်ထားသော Link 2-3 ခုကို ခွဲထုတ်ပေးခြင်း
     private List<String[]> parseVideoLinks(String rawUrl) {
         List<String[]> links = new ArrayList<>();
         if (rawUrl == null || rawUrl.trim().isEmpty()) return links;
@@ -1157,7 +1391,7 @@ public class MainActivity extends AppCompatActivity {
         }
         new AlertDialog.Builder(this)
                 .setIcon(R.drawable.ic_launcher)
-                .setTitle("Server ရွေးချယ်ပါ")
+                .setTitle("Server / ရုပ်ထွက် ရွေးချယ်ပါ")
                 .setItems(labels, (dialog, which) -> {
                     String[] chosen = links.get(which);
                     choosePlayerAndPlay(chosen[1], title);
@@ -1172,7 +1406,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         String[] players = new String[]{
-                "Cine Box Player (Built-in)",
+                "Cine Box Player (Auto Quality)",
                 "VLC Player (External)"
         };
         new AlertDialog.Builder(this)
@@ -1236,27 +1470,27 @@ public class MainActivity extends AppCompatActivity {
                 bg.setColor(Color.parseColor("#1A1F2C"));
                 bg.setCornerRadius(dp(10));
                 card.setBackground(bg);
-                card.setPadding(dp(8), dp(8), dp(8), dp(10));
+                card.setPadding(dp(7), dp(7), dp(7), dp(9));
 
                 posterView = new ImageView(MainActivity.this);
                 posterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 posterView.setBackgroundColor(Color.parseColor("#262D3D"));
                 LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(190));
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(165));
                 card.addView(posterView, imgLp);
 
                 titleView = new TextView(MainActivity.this);
                 titleView.setTextColor(Color.WHITE);
-                titleView.setTextSize(14f);
+                titleView.setTextSize(13f);
                 titleView.setTypeface(Typeface.DEFAULT_BOLD);
                 titleView.setMaxLines(2);
                 titleView.setEllipsize(TextUtils.TruncateAt.END);
-                titleView.setPadding(dp(2), dp(8), dp(2), dp(2));
+                titleView.setPadding(dp(2), dp(7), dp(2), dp(2));
                 card.addView(titleView);
 
                 metaView = new TextView(MainActivity.this);
                 metaView.setTextColor(Color.parseColor("#9AA4B2"));
-                metaView.setTextSize(11f);
+                metaView.setTextSize(10.5f);
                 metaView.setMaxLines(1);
                 metaView.setEllipsize(TextUtils.TruncateAt.END);
                 metaView.setPadding(dp(2), 0, dp(2), 0);
@@ -1279,7 +1513,7 @@ public class MainActivity extends AppCompatActivity {
                 meta = "● LIVE FREE" + (meta.isEmpty() ? "" : " • " + meta);
                 metaView.setTextColor(Color.parseColor("#4ADE80"));
                 posterView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                posterView.setPadding(dp(16), dp(16), dp(16), dp(16));
+                posterView.setPadding(dp(14), dp(14), dp(14), dp(14));
             } else {
                 if (g.isSeries) {
                     meta = g.episodes.size() + " Episodes" + (meta.isEmpty() ? "" : " • " + meta);
@@ -1426,7 +1660,7 @@ public class MainActivity extends AppCompatActivity {
     private GradientDrawable createInputBg() {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor("#1C2230"));
-        bg.setCornerRadius(dp(10));
+        bg.setCornerRadius(dp(8));
         bg.setStroke(dp(1), Color.parseColor("#323B4F"));
         return bg;
     }
@@ -1451,14 +1685,31 @@ public class MainActivity extends AppCompatActivity {
     private StateListDrawable createTabSelector(boolean active) {
         GradientDrawable focused = new GradientDrawable();
         focused.setColor(Color.parseColor("#E50914"));
-        focused.setCornerRadius(dp(10));
+        focused.setCornerRadius(dp(8));
         focused.setStroke(dp(2), Color.WHITE);
 
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(Color.parseColor(active ? "#E50914" : "#1F2636"));
-        normal.setCornerRadius(dp(10));
-        if (!active) {
-            normal.setStroke(dp(1), Color.parseColor("#323B4F"));
+        normal.setCornerRadius(dp(8));
+
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
+        states.addState(new int[]{android.R.attr.state_pressed}, focused);
+        states.addState(new int[]{}, normal);
+        return states;
+    }
+
+    private StateListDrawable createSubCatSelector(boolean active) {
+        GradientDrawable focused = new GradientDrawable();
+        focused.setColor(Color.parseColor("#33415C"));
+        focused.setCornerRadius(dp(6));
+        focused.setStroke(dp(1), Color.parseColor("#E50914"));
+
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(Color.parseColor(active ? "#2C354A" : "#00000000"));
+        normal.setCornerRadius(dp(6));
+        if (active) {
+            normal.setStroke(dp(1), Color.parseColor("#E50914"));
         }
 
         StateListDrawable states = new StateListDrawable();
@@ -1471,12 +1722,12 @@ public class MainActivity extends AppCompatActivity {
     private StateListDrawable createButtonSelector(boolean active) {
         GradientDrawable focused = new GradientDrawable();
         focused.setColor(Color.parseColor("#E50914"));
-        focused.setCornerRadius(dp(18));
+        focused.setCornerRadius(dp(12));
         focused.setStroke(dp(2), Color.WHITE);
 
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(Color.parseColor(active ? "#E50914" : "#252B3B"));
-        normal.setCornerRadius(dp(18));
+        normal.setCornerRadius(dp(12));
 
         StateListDrawable states = new StateListDrawable();
         states.addState(new int[]{android.R.attr.state_focused}, focused);
